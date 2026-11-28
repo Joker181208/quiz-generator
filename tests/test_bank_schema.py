@@ -89,13 +89,14 @@ class BankSchemaTest(unittest.TestCase):
 
 
 class AdapterTest(unittest.TestCase):
-    def test_legacy_array_gets_numeric_ids_and_global_numbers(self):
+    def test_legacy_array_gets_string_ids_and_global_numbers(self):
         raw = [{"id":"c1q1","chapter":1,"num":1,"type":"single","stem":"Q",
                 "options":[{"key":"A","text":"a"}],"answer":["A"],"answerText":"A",
                 "explanation":"e","sources":"1.1"}]
         out = adapters.adapt_legacy_array(raw)
-        assert out["questions"][0]["id"] == 101
+        assert out["questions"][0]["id"] == "101"
         assert out["questions"][0]["num"] == 1
+        self.assertEqual(validate_bank(out), [])
 
     def test_legacy_array_maps_options_and_derives_counts_without_mutation(self):
         raw = [legacy_question(), {**legacy_question(), "id": "c2q3", "chapter": 2, "num": 3}]
@@ -104,7 +105,7 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(raw, original)
         self.assertEqual(out["questions"][0]["options"], {"A": "a"})
         self.assertEqual(out["questions"][0]["no"], 1)
-        self.assertEqual(out["questions"][1]["id"], 203)
+        self.assertEqual(out["questions"][1]["id"], "203")
         self.assertEqual(out["counts"], {"total": 2, "single": 2, "multi": 0, "judge": 0, "subject": 0})
         self.assertEqual(out["pending_review"], [])
 
@@ -121,12 +122,18 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(bank, original)
         self.assertEqual(validate_bank(out), [])
 
-    def test_wrapped_legacy_questions_are_normalized(self):
-        wrapped = {"title": "旧题库", "questions": [legacy_question()], "pending_review": []}
+    def test_wrapped_legacy_questions_and_pending_review_ids_are_normalized(self):
+        wrapped = {
+            "title": "旧题库",
+            "questions": [legacy_question()],
+            "pending_review": ["c1q1"],
+        }
         out = adapters.adapt_wrapped_bank(wrapped)
-        self.assertEqual(out["questions"][0]["id"], 101)
+        self.assertEqual(out["questions"][0]["id"], "101")
         self.assertEqual(out["questions"][0]["options"], {"A": "a"})
         self.assertEqual(out["counts"]["total"], 1)
+        self.assertEqual(out["pending_review"], ["101"])
+        self.assertEqual(validate_bank(out), [])
 
     def test_malformed_legacy_type_is_reported_by_validator_not_counter(self):
         raw = [legacy_question()]
@@ -166,6 +173,47 @@ class ValidatorCliTest(unittest.TestCase):
             result = self.run_cli(path, "--strict")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "OK: 1 questions")
+
+    def test_duplicate_option_keys_are_reported_across_bank_formats(self):
+        canonical = load_bank(ROOT / "examples/demo-bank.json")
+        original_options = json.dumps(
+            canonical["questions"][0]["options"], ensure_ascii=False, separators=(",", ":")
+        )
+        canonical_text = json.dumps(canonical, ensure_ascii=False, separators=(",", ":"))
+        wrapped_legacy = {
+            "title": "旧题库",
+            "questions": [legacy_question()],
+            "pending_review": [],
+        }
+        wrapped_legacy["questions"][0]["options"] = [
+            {"key": "A", "text": "a"},
+            {"key": "A", "text": "b"},
+        ]
+        cases = (
+            (
+                "adjacent canonical keys",
+                canonical_text.replace(original_options, '{"A":"a","A":"b"}', 1),
+                "ERROR q1 options: 存在重复 key：A",
+            ),
+            (
+                "separated canonical keys",
+                canonical_text.replace(original_options, '{"A":"a","B":"b","A":"c"}', 1),
+                "ERROR q1 options: 存在重复 key：A",
+            ),
+            (
+                "wrapped legacy option keys",
+                json.dumps(wrapped_legacy, ensure_ascii=False),
+                "ERROR q1: options: 选项 key 重复：A",
+            ),
+        )
+        for name, text, message in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "duplicate-options.json"
+                path.write_text(text, encoding="utf-8")
+                result = self.run_cli(path, "--strict")
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(message, result.stdout)
+            self.assertEqual(result.stderr, "")
 
     def test_strict_errors_include_question_number_field_and_exit_one(self):
         with tempfile.TemporaryDirectory() as directory:

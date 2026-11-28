@@ -71,7 +71,7 @@ def _adapt_question(question: Any, index: int, *, legacy_id: bool) -> dict:
             local_number = int(match.group(2))
         if type(chapter) is not int or type(local_number) is not int:
             raise ValueError(f"q{number} id: 必须是 c<章节>q<题号> 格式")
-        out["id"] = chapter * 100 + local_number
+        out["id"] = str(chapter * 100 + local_number)
     if "no" not in out and "num" in out:
         out["no"] = out["num"]
     out["options"] = _options(question.get("options"), number)
@@ -89,7 +89,7 @@ def _adapt_question(question: Any, index: int, *, legacy_id: bool) -> dict:
 def adapt_legacy_array(bank: Any) -> dict:
     """Map a legacy FDE array to canonical fields and derive bank counts.
 
-    Legacy ids such as ``c1q1`` become numeric ids (``101``). The original
+    Legacy ids such as ``c1q1`` become string ids (``"101"``). The original
     ``num`` is retained alongside canonical ``no`` for compatibility.
     """
     if not isinstance(bank, list):
@@ -117,6 +117,19 @@ def adapt_wrapped_bank(bank: Any) -> dict:
     out["questions"] = [
         _adapt_question(q, i, legacy_id=False) for i, q in enumerate(questions)
     ]
+    id_map = {
+        question["id"]: adapted["id"]
+        for question, adapted in zip(questions, out["questions"])
+        if isinstance(question, dict)
+        and isinstance(question.get("id"), str)
+        and isinstance(adapted.get("id"), str)
+    }
+    pending_review = out.get("pending_review")
+    if isinstance(pending_review, list):
+        out["pending_review"] = [
+            id_map.get(item, item) if isinstance(item, str) else item
+            for item in pending_review
+        ]
     out.setdefault("title", "旧版导入题库")
     out.setdefault("subtitle", "由包装题库自动适配")
     out.setdefault("source", "旧版题库导入")

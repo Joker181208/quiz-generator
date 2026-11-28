@@ -38,7 +38,7 @@ def _adapt(bank: Any) -> dict:
 
 
 def _canonical_ids(bank: dict) -> dict:
-    """Bridge the brief's numeric legacy ids to Task 1's string-id schema."""
+    """Normalize numeric ids retained from permissive wrapped input."""
     out = copy.deepcopy(bank)
     for question in out["questions"]:
         if type(question.get("id")) is int:
