@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+*.pyo
+output/
+projects/
+site/
+.qoder.site
+*.log
+.DS_Store
+node_modules/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
