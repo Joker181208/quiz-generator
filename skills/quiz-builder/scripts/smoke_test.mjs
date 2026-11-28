@@ -9,10 +9,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
 
-const SMOKE_SCRIPT = new URL("../../../tests/smoke.js", import.meta.url);
+const SMOKE_SCRIPT = new URL("./smoke_assertions.js", import.meta.url);
+const QUESTION_TYPES = ["single", "multi", "judge", "subject"];
 const EXPECTED_SMOKE_ASSERTIONS = [
-  "demo_question_count",
-  "demo_question_types",
+  "question_count",
+  "question_types",
   "practice_correct_answer_grades_and_logs",
   "practice_wrong_answer_grades_and_logs",
   "exam_does_not_log_before_submit",
@@ -60,6 +61,7 @@ function parseOptions(argv) {
       html: { type: "string" },
       chrome: { type: "string" },
       port: { type: "string", default: "9222" },
+      expect: { type: "string" },
       help: { type: "boolean", short: "h" },
     },
   });
@@ -74,7 +76,62 @@ function parseOptions(argv) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new SmokeError("invalid_port", "--port must be an integer from 1 to 65535");
   }
-  return { html: values.html, chrome: chrome.trim(), port };
+  const expect = values.expect === undefined ? null : parseExpectation(values.expect);
+  return { html: values.html, chrome: chrome.trim(), port, expect };
+}
+
+function parseExpectation(raw) {
+  let value;
+  try {
+    value = JSON.parse(raw);
+  } catch (error) {
+    throw new SmokeError("invalid_expect", `--expect must be valid JSON: ${error.message}`);
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new SmokeError("invalid_expect", "--expect must be a JSON object");
+  }
+  const allowedKeys = new Set(["total", "types", "ids"]);
+  const unknownKeys = Object.keys(value).filter(key => !allowedKeys.has(key));
+  if (unknownKeys.length) {
+    throw new SmokeError("invalid_expect", `unknown expectation keys: ${unknownKeys.join(", ")}`);
+  }
+  if (!Number.isInteger(value.total) || value.total < 1) {
+    throw new SmokeError("invalid_expect", "expect.total must be a positive integer");
+  }
+  if (!value.types || typeof value.types !== "object" || Array.isArray(value.types)) {
+    throw new SmokeError("invalid_expect", "expect.types must be an object of question counts");
+  }
+  const unknownTypes = Object.keys(value.types).filter(type => !QUESTION_TYPES.includes(type));
+  if (unknownTypes.length) {
+    throw new SmokeError("invalid_expect", `unknown question types: ${unknownTypes.join(", ")}`);
+  }
+  const types = {};
+  for (const type of QUESTION_TYPES) {
+    const count = Object.hasOwn(value.types, type) ? value.types[type] : 0;
+    if (!Number.isInteger(count) || count < 0) {
+      throw new SmokeError("invalid_expect", `expect.types.${type} must be a non-negative integer`);
+    }
+    types[type] = count;
+  }
+  if (Object.values(types).reduce((sum, count) => sum + count, 0) !== value.total) {
+    throw new SmokeError("invalid_expect", "expect.types counts must add up to expect.total");
+  }
+  if (Object.hasOwn(value, "ids")) {
+    if (!Array.isArray(value.ids) || value.ids.length !== value.total) {
+      throw new SmokeError("invalid_expect", "expect.ids must contain exactly expect.total ids");
+    }
+    if (value.ids.some(id => typeof id !== "string" || id.length === 0)) {
+      throw new SmokeError("invalid_expect", "expect.ids must contain only non-empty strings");
+    }
+    if (new Set(value.ids).size !== value.ids.length) {
+      throw new SmokeError("invalid_expect", "expect.ids must not contain duplicates");
+    }
+  }
+  return {
+    total: value.total,
+    types,
+    ...(Object.hasOwn(value, "ids") ? { ids: value.ids } : {}),
+  };
 }
 
 async function requireFile(file, code, label) {
@@ -388,7 +445,11 @@ async function runSmoke(options, html, smokeSource) {
       await cdp.send("Page.navigate", { url });
       await waitForQuiz(cdp, processError);
 
-      const prepare = await evaluate(cdp, `${smokeSource}\n;globalThis.runQuizSmoke("prepare");`);
+      const expectation = JSON.stringify(options.expect);
+      const prepare = await evaluate(
+        cdp,
+        `${smokeSource}\n;globalThis.runQuizSmoke("prepare", ${expectation});`,
+      );
       assertions.push(...validateAssertions(prepare, "prepare"));
 
       await cdp.send("Page.reload", { ignoreCache: true });
@@ -399,7 +460,10 @@ async function runSmoke(options, html, smokeSource) {
         deviceScaleFactor: 1,
         mobile: false,
       });
-      const verify = await evaluate(cdp, `${smokeSource}\n;globalThis.runQuizSmoke("verify");`);
+      const verify = await evaluate(
+        cdp,
+        `${smokeSource}\n;globalThis.runQuizSmoke("verify", ${expectation});`,
+      );
       assertions.push(...validateAssertions(verify, "verify"));
       validateAssertionSet(assertions);
 
@@ -440,6 +504,7 @@ async function runSmoke(options, html, smokeSource) {
     html: options.html,
     url,
     port: options.port,
+    expect_source: options.expect ? "cli" : "demo_default",
     duration_ms: Date.now() - startedAt,
     assertions,
     browser_errors: browserErrors,
@@ -454,12 +519,18 @@ async function main() {
   let url = "";
   let port = null;
   let html = "";
+  let expectSource = "demo_default";
   try {
     const options = parseOptions(process.argv.slice(2));
     if (options.help) {
-      process.stdout.write("Usage: node smoke_test.mjs --html <path> --chrome <path> [--port 9222]\n");
+      process.stdout.write(
+        "Usage: node smoke_test.mjs --html <path> --chrome <path> [--port 9222] [--expect <json>]\n"
+        + "--expect: {\"total\":6,\"types\":{\"single\":2,\"multi\":1,\"judge\":2,\"subject\":1}}\n"
+        + "expect.ids is optional; when --expect is omitted, the bundled 6-question demo defaults are used.\n",
+      );
       return 0;
     }
+    expectSource = options.expect ? "cli" : "demo_default";
     html = options.html;
     port = options.port;
     await requireFile(options.html, "missing_html", "--html");
@@ -476,11 +547,15 @@ async function main() {
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     return result.ok ? 0 : 1;
   } catch (error) {
+    if (error instanceof SmokeError && error.code === "invalid_expect") {
+      expectSource = "cli";
+    }
     const result = {
       ok: false,
       html,
       url,
       port,
+      expect_source: expectSource,
       duration_ms: Date.now() - startedAt,
       assertions,
       browser_errors: browserErrors,
