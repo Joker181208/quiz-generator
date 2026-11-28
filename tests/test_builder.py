@@ -1,0 +1,304 @@
+import copy
+import importlib
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+build_quiz = importlib.import_module("skills.quiz-builder.scripts.build_quiz")
+bank_schema = importlib.import_module("skills.quiz-builder.scripts.bank_schema")
+
+ROOT = Path(__file__).resolve().parents[1]
+BANK_PATH = ROOT / "examples/demo-bank.json"
+CONFIG_PATH = ROOT / "examples/demo-config.json"
+SCRIPT_PATH = ROOT / "skills/quiz-builder/scripts/build_quiz.py"
+
+
+def load_fixtures():
+    bank = bank_schema.load_bank(BANK_PATH)
+    config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    return bank, config
+
+
+def embedded_questions(html):
+    match = re.search(r"^const QUESTIONS = (.*);$", html, re.MULTILINE)
+    if not match:
+        raise AssertionError("generated HTML has no QUESTIONS assignment")
+    return json.loads(match.group(1))
+
+
+class BuilderTest(unittest.TestCase):
+    def test_build_local_embeds_bank_and_title(self):
+        bank, cfg = load_fixtures()
+        html = build_quiz.build(bank, cfg, "local")
+        self.assertIn("示例认证", html)
+        self.assertNotIn("__QUESTIONS__", html)
+        self.assertIn("localStorage", html)
+
+    def test_canonical_string_ids_and_options_are_adapted_for_template(self):
+        bank, cfg = load_fixtures()
+        questions = embedded_questions(build_quiz.build(bank, cfg))
+        self.assertEqual(
+            [question["id"] for question in questions],
+            [
+                "demo-single-001",
+                "demo-single-002",
+                "demo-multi-001",
+                "demo-judge-001",
+                "demo-judge-002",
+                "demo-subject-001",
+            ],
+        )
+        self.assertEqual([question["num"] for question in questions], [1, 2, 3, 4, 5, 6])
+        self.assertEqual(
+            questions[0]["options"],
+            [
+                {"key": "A", "text": "核对题干、选项与答案"},
+                {"key": "B", "text": "直接跳过检查"},
+                {"key": "C", "text": "凭猜测选择答案"},
+                {"key": "D", "text": "删除题目记录"},
+            ],
+        )
+        self.assertNotIn("no", questions[0])
+        self.assertTrue(all(isinstance(question["id"], str) for question in questions))
+
+    def test_all_placeholders_are_replaced_in_both_modes(self):
+        bank, cfg = load_fixtures()
+        for mode in ("local", "cloud"):
+            with self.subTest(mode=mode):
+                html = build_quiz.build(bank, cfg, mode)
+                self.assertEqual(re.findall(r"__[A-Z][A-Z0-9_]*__", html), [])
+
+    def test_local_mode_uses_local_storage_without_cloud_endpoint(self):
+        bank, cfg = load_fixtures()
+        html = build_quiz.build(bank, cfg, "local")
+        self.assertIn("let DB = load();", html)
+        self.assertIn("localStorage.getItem(LS)", html)
+        self.assertNotIn("/functions/v1/app/api/state", html)
+        self.assertNotIn("async function boot()", html)
+        self.assertIn("\nrender();\n</script>", html)
+
+    def test_cloud_mode_keeps_same_origin_function_sync(self):
+        bank, cfg = load_fixtures()
+        html = build_quiz.build(bank, cfg, "cloud")
+        self.assertIn("fetch('/functions/v1/app/api/state')", html)
+        self.assertIn("method:'PUT'", html)
+        self.assertIn("async function boot()", html)
+        self.assertIn("\nboot();\n</script>", html)
+        self.assertIn("localStorage", html)
+        self.assertNotIn("let DB = load();", html)
+
+    def test_cloud_file_preview_skips_network_and_keeps_banner_outside_main(self):
+        bank, cfg = load_fixtures()
+        html = build_quiz.build(bank, cfg, "cloud")
+        self.assertIn(
+            "async function boot(){\n  DB = readCache() || defaultState();\n  if(location.protocol==='file:'){ SYNC='offline'; writeCache(); render(); updateSyncBadge(); return; }",
+            html,
+        )
+        self.assertIn("const host=document.querySelector('.app'); if(host) host.before(el);", html)
+
+    def test_config_values_are_rendered_in_their_intended_contexts(self):
+        bank, cfg = load_fixtures()
+        cfg.update(
+            app_title="自定义标题",
+            mob_title="移动标题",
+            brand_h1="品牌标题",
+            brand_p="品牌说明",
+            ls_key="custom_key_v1",
+            exam_iso="2027-01-31T09:00:00+08:00",
+            exam_label="2027-01-31 09:00",
+            site_url="https://example.com/quiz/",
+            notes=True,
+        )
+        html = build_quiz.build(bank, cfg, "cloud")
+        for value in (
+            "<title>自定义标题</title>",
+            "移动标题",
+            "<h1>品牌标题</h1>",
+            "<p>品牌说明</p>",
+            'const LS = "custom_key_v1";',
+            'const EXAM_LABEL = "2027-01-31 09:00";',
+            'const SITE_URL = "https://example.com/quiz/";',
+            "const NOTES = true;",
+        ):
+            with self.subTest(value=value):
+                self.assertIn(value, html)
+        self.assertNotIn("2026-11-21 05:59", html)
+
+    def test_embedded_json_and_html_resist_script_injection(self):
+        bank, cfg = load_fixtures()
+        bank["questions"][0]["stem"] = "</script><script>alert(1)</script>"
+        cfg["app_title"] = "</title><script>alert(2)</script>"
+        cfg["ls_key"] = 'key";alert(3);//'
+        html = build_quiz.build(bank, cfg, "local")
+        self.assertNotIn("</script><script>alert(1)</script>", html)
+        self.assertNotIn("</title><script>alert(2)</script>", html)
+        self.assertNotIn('const LS = "key";alert(3);//";', html)
+        self.assertIn("\\u003c/script\\u003e", html)
+        self.assertIn("&lt;/title&gt;&lt;script&gt;", html)
+
+    def test_placeholder_like_config_values_are_not_rewritten(self):
+        bank, cfg = load_fixtures()
+        cfg["site_url"] = "https://example.com/__CACHE_KEY__"
+        cfg["ls_key"] = "demo___SITE_URL__"
+        html = build_quiz.build(bank, cfg, "cloud")
+        self.assertIn('const SITE_URL = "https://example.com/__CACHE_KEY__";', html)
+        self.assertIn('const CACHE_KEY = "demo___SITE_URL___cache";', html)
+
+    def test_runtime_interpolation_escapes_bank_controlled_attributes(self):
+        bank, cfg = load_fixtures()
+        html = build_quiz.build(bank, cfg)
+        for unsafe in (
+            'data-o="${o.key}"',
+            '<span class="k">${o.key}</span>',
+            'data-id="${id}"',
+            'data-mid="${id}"',
+            '${missed.join("、")}',
+            '${wrongSel.join("、")}',
+            '${e.no}',
+        ):
+            with self.subTest(fragment=unsafe):
+                self.assertNotIn(unsafe, html)
+
+    def test_build_does_not_mutate_inputs_and_is_deterministic(self):
+        bank, cfg = load_fixtures()
+        original_bank = copy.deepcopy(bank)
+        original_cfg = copy.deepcopy(cfg)
+        first = build_quiz.build(bank, cfg)
+        second = build_quiz.build(bank, cfg)
+        self.assertEqual(first, second)
+        self.assertEqual(bank, original_bank)
+        self.assertEqual(cfg, original_cfg)
+
+    def test_placeholder_like_bank_text_is_not_rewritten(self):
+        bank, cfg = load_fixtures()
+        bank["questions"][0]["stem"] = "请保留原文 __APP_TITLE__ 与 __SEED_TS__"
+        questions = embedded_questions(build_quiz.build(bank, cfg))
+        self.assertEqual(questions[0]["stem"], "请保留原文 __APP_TITLE__ 与 __SEED_TS__")
+
+    def test_generated_page_has_no_stale_source_metadata(self):
+        bank, cfg = load_fixtures()
+        html = build_quiz.build(bank, cfg)
+        self.assertNotIn('id="sTotal">350', html)
+        self.assertNotIn("2026-11-12", html)
+        self.assertNotIn("交给我", html)
+
+    def test_seed_is_empty_and_memo_is_derived_only_when_enabled(self):
+        bank, cfg = load_fixtures()
+        html = build_quiz.build(bank, cfg, "local")
+        self.assertIn("const SEED = [];", html)
+        self.assertIn("const SEED_TS = 0;", html)
+        memo_match = re.search(r"^const MEMO = (.*);$", html, re.MULTILINE)
+        self.assertIsNotNone(memo_match)
+        memo = json.loads(memo_match.group(1))
+        self.assertEqual(list(memo), ["demo-subject-001"])
+        self.assertEqual(memo["demo-subject-001"]["fmt"], "text")
+        self.assertEqual(
+            memo["demo-subject-001"]["mn"],
+            "应逐项检查必填字段，并核对题号、id、题型、答案与解析等信息。",
+        )
+
+        cfg["enable_memo"] = False
+        disabled = build_quiz.build(bank, cfg, "local")
+        self.assertIn("const MEMO = {};", disabled)
+        self.assertIn("const ENABLE_MEMO = false;", disabled)
+        self.assertIn('if(!ENABLE_MEMO || !N_SUBJECT) $("mMemo").style.display="none";', disabled)
+
+    def test_pending_review_ids_are_marked_without_changing_source_bank(self):
+        bank, cfg = load_fixtures()
+        bank["pending_review"] = ["demo-single-001"]
+        questions = embedded_questions(build_quiz.build(bank, cfg))
+        self.assertIn("待复核", questions[0]["review_flags"])
+        self.assertEqual(bank["questions"][0]["review_flags"], [])
+        self.assertEqual(questions[1]["review_flags"], [])
+
+    def test_invalid_bank_is_rejected_before_rendering(self):
+        bank, cfg = load_fixtures()
+        bank["questions"][0]["answer"] = []
+        with self.assertRaisesRegex(ValueError, "answer"):
+            build_quiz.build(bank, cfg)
+
+    def test_invalid_mode_is_rejected(self):
+        bank, cfg = load_fixtures()
+        with self.assertRaisesRegex(ValueError, "mode"):
+            build_quiz.build(bank, cfg, "preview")
+
+    def test_config_requires_all_fields_with_correct_types(self):
+        bank, cfg = load_fixtures()
+        cases = (
+            ("missing", lambda value: value.pop("notes"), "notes"),
+            ("wrong boolean", lambda value: value.update(enable_memo="true"), "enable_memo"),
+            ("wrong string", lambda value: value.update(app_title=1), "app_title"),
+            ("empty key", lambda value: value.update(ls_key=""), "ls_key"),
+            ("unsafe url", lambda value: value.update(site_url="javascript:alert(1)"), "site_url"),
+        )
+        for name, mutate, field in cases:
+            with self.subTest(name=name):
+                invalid = copy.deepcopy(cfg)
+                mutate(invalid)
+                with self.assertRaisesRegex(ValueError, field):
+                    build_quiz.build(bank, invalid)
+
+    def test_local_output_backs_up_existing_file(self):
+        bank, cfg = load_fixtures()
+        html = build_quiz.build(bank, cfg, "local")
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "quiz.html"
+            output.write_text("old generated quiz", encoding="utf-8")
+            result = build_quiz.write_output(html, output, "local")
+            backup = Path(directory) / "quiz_v1备份.html"
+            self.assertEqual(result, output)
+            self.assertEqual(output.read_text(encoding="utf-8"), html)
+            self.assertEqual(backup.read_text(encoding="utf-8"), "old generated quiz")
+
+    def test_cloud_output_does_not_create_backup(self):
+        bank, cfg = load_fixtures()
+        html = build_quiz.build(bank, cfg, "cloud")
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "index.html"
+            output.write_text("old cloud quiz", encoding="utf-8")
+            build_quiz.write_output(html, output, "cloud")
+            self.assertEqual(output.read_text(encoding="utf-8"), html)
+            self.assertFalse((Path(directory) / "index_v1备份.html").exists())
+
+    def test_cli_is_portable_and_creates_local_backup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            portable = Path(directory) / "portable"
+            scripts = portable / "skills/quiz-builder/scripts"
+            assets = portable / "skills/quiz-builder/assets"
+            scripts.mkdir(parents=True)
+            shutil.copytree(ROOT / "skills/quiz-builder/assets", assets)
+            shutil.copy2(SCRIPT_PATH, scripts / "build_quiz.py")
+            shutil.copy2(ROOT / "skills/quiz-builder/scripts/bank_schema.py", scripts / "bank_schema.py")
+            output = portable / "dist/quiz.html"
+            output.parent.mkdir()
+            output.write_text("previous", encoding="utf-8")
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(scripts / "build_quiz.py"),
+                    str(BANK_PATH),
+                    str(CONFIG_PATH),
+                    "--mode",
+                    "local",
+                    "--out",
+                    str(output),
+                ],
+                cwd=directory,
+                text=True,
+                encoding="utf-8",
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stderr, "")
+            self.assertIn("示例认证", output.read_text(encoding="utf-8"))
+            self.assertEqual((output.parent / "quiz_v1备份.html").read_text(encoding="utf-8"), "previous")
+
+
+if __name__ == "__main__":
+    unittest.main()
