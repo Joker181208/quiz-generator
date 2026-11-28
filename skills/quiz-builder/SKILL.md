@@ -84,6 +84,7 @@ node "<技能目录>/scripts/smoke_test.mjs" --html "<互动刷题页.html>" --c
 
 - 交付最终 HTML、config、canonical bank 的交付副本及验证摘要；仅在授权范围内附带源题库。
 - 记录题数、题型、严格校验结果、浏览器断言结果、发布地址与未决项。
+- 公开仓库必须包含 README，并按 [公开仓库发布](references/public-release.md) 检查命名、可见性、泄漏扫描、推送与远端 HEAD 回读。
 - 按 [隐私边界](references/privacy.md) 检查交付目录和公开提交范围。
 - 不将本地暂存、cloud 草稿或冒烟通过表述为云端发布成功。
 
@@ -93,6 +94,7 @@ node "<技能目录>/scripts/smoke_test.mjs" --html "<互动刷题页.html>" --c
 - 使用 [题库 schema](references/bank-schema.md) 核对字段、题型与校验边界。
 - 使用 [QA 清单](references/qa-checklist.md) 完成内容和浏览器验收。
 - 使用 [Qoder Sites 发布](references/sites-publishing.md) 处理可选云端交付。
+- 使用 [公开仓库发布](references/public-release.md) 处理 README、GitHub 命名、可见性、安全门与远端 HEAD 回读。
 - 使用 [隐私边界](references/privacy.md) 审查仓库、交付包与云端数据。
 - 从 `scripts/validate_bank.py`、`scripts/build_quiz.py`、`scripts/smoke_test.mjs` 进入确定性流程；从 `scripts/new_project.py` 调用云端项目脚手架。
 - 从 `assets/quiz_template.html` 与 `assets/backend/` 读取生成器和后端资产；安装技能时保留完整目录结构。
