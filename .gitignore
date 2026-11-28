@@ -5,6 +5,7 @@ output/
 projects/
 site/
 .qoder.site
+.*.qoder.site
 *.log
 .DS_Store
 node_modules/
