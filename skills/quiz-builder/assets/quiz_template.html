@@ -302,13 +302,14 @@ textarea:focus{outline:none;border-color:var(--dom2);box-shadow:0 0 0 3px rgba(1
 const QUESTIONS = __QUESTIONS__;
 const SEED = __SEED__;
 const SEED_TS = __SEED_TS__;
-const MEMO = __MEMO__;
+const MEMO = JSON.parse(__MEMO__);
 const ENABLE_MEMO = __ENABLE_MEMO__;
-const byId = {}; QUESTIONS.forEach(q=>byId[q.id]=q);
+const byId = Object.create(null); QUESTIONS.forEach(q=>byId[q.id]=q);
 const TYPE_NAME = {single:"单选题",multi:"多选题",judge:"判断题",subject:"简答题"};
 const TYPE_HUE = {single:"var(--road)",multi:"var(--car)",judge:"var(--tree)",subject:"var(--lane)"};
 const TOTAL = QUESTIONS.length;
 const N_SUBJECT = QUESTIONS.filter(q=>q.type==="subject").length;
+const MEMO_ENABLED = ENABLE_MEMO && N_SUBJECT>0;
 const CHAPTERS = [...new Set(QUESTIONS.map(q=>q.chapter).filter(c=>c!=null))].sort((a,b)=>a-b);
 const HAS_CH = CHAPTERS.length>0;
 const NOTES = __NOTES__;
@@ -316,6 +317,40 @@ const LS = __LS_KEY__;
 const $ = id=>document.getElementById(id);
 const esc = s=>String(s??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
 const dayKey = t=>{const d=new Date(t);return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0");};
+function ownValue(obj,key){ return obj!=null && Object.prototype.hasOwnProperty.call(obj,key) ? obj[key] : undefined; }
+function idMap(source){
+  const map=Object.create(null);
+  if(source && typeof source==="object") for(const [id,value] of Object.entries(source)) map[id]=value;
+  return map;
+}
+function mergeIdMap(current,incoming){
+  const merged=idMap(current);
+  for(const [id,value] of Object.entries(idMap(incoming))){
+    if(!value || typeof value!=="object") continue;
+    const cur=ownValue(merged,id);
+    if(!cur || (value.last||0)>(cur.last||0)) merged[id]=value;
+  }
+  return merged;
+}
+function normalizeProgress(progress){
+  if(!progress || typeof progress!=="object") return null;
+  progress.answers=idMap(ownValue(progress,"answers"));
+  return progress;
+}
+function normalizeState(state){
+  const s=state && typeof state==="object" ? state : {};
+  const coach=ownValue(s,"coach");
+  s.log=Array.isArray(ownValue(s,"log"))?s.log:[];
+  s.sessions=Array.isArray(ownValue(s,"sessions"))?s.sessions:[];
+  s.marks=Array.isArray(ownValue(s,"marks"))?s.marks:[];
+  s.progress=normalizeProgress(ownValue(s,"progress"));
+  s.coach=Object.create(null);
+  for(const key of Object.keys(COACH_DEFAULT)) s.coach[key]=ownValue(coach,key) ?? COACH_DEFAULT[key];
+  s.sched=idMap(ownValue(s,"sched")); s.memo=idMap(ownValue(s,"memo")); s.notes=idMap(ownValue(s,"notes"));
+  s.feed=Array.isArray(ownValue(s,"feed"))?s.feed:[];
+  s.lastCoachMsg=ownValue(s,"lastCoachMsg")||null;
+  return s;
+}
 
 const COACH_DEFAULT = { budget:120, weight:60, batch:20, interval:"1-3-7", mastery:2, requeue:3, auto:true, shuffle:false, sound:false };
 __STORAGE_BLOCK__
@@ -324,14 +359,14 @@ let UI = { mode:"practice", types:Object.keys(TYPE_NAME).filter(t=>QUESTIONS.som
 let S = null; // session
 
 /* ---------- 统计 ---------- */
-function latestPerId(){ const m={}; for(const e of DB.log) m[e.id]=e; return m; }
+function latestPerId(){ const m=Object.create(null); for(const e of DB.log) m[e.id]=e; return m; }
 function stats(){
   const latest = latestPerId();
   const ids = Object.keys(latest);
   const right = ids.filter(id=>latest[id].ok).length;
   const byType={};
   for(const t of Object.keys(TYPE_NAME)){ const sub=ids.filter(id=>byId[id]&&byId[id].type===t); byType[t]={n:sub.length,ok:sub.filter(id=>latest[id].ok).length}; }
-  const days={}; for(const e of DB.log){ const k=dayKey(e.t); days[k]=days[k]||{n:0,ok:0}; days[k].n++; if(e.ok)days[k].ok++; }
+  const days=Object.create(null); for(const e of DB.log){ const k=dayKey(e.t); days[k]=days[k]||{n:0,ok:0}; days[k].n++; if(e.ok)days[k].ok++; }
   let streak=0; const d=new Date();
   if(!days[dayKey(d.getTime())]) d.setDate(d.getDate()-1);
   while(days[dayKey(d.getTime())]){ streak++; d.setDate(d.getDate()-1); }
@@ -345,13 +380,13 @@ const DAY = 86400000;
 const EXAM_TS = new Date(__EXAM_TS__).getTime();
 const EXAM_LABEL = __EXAM_LABEL__;
 const iv = ()=> DB.coach.interval.split("-").map(Number);
-function schedFor(id){ return DB.sched[id] || (DB.sched[id]={seen:0,streak:0,due:0,last:0}); }
+function schedFor(id){ DB.sched=idMap(DB.sched); return ownValue(DB.sched,id) || (DB.sched[id]={seen:0,streak:0,due:0,last:0}); }
 function pushFeed(kind,msg){ DB.feed.unshift({kind,msg,t:Date.now()}); DB.feed=DB.feed.slice(0,6); }
 function dueWrong(){ const now=Date.now(), l=latestPerId();
-  return Object.keys(l).filter(id=>byId[id]&&!l[id].ok&&UI.types.includes(byId[id].type)&&(!DB.sched[id]||DB.sched[id].due<=now)); }
+  return Object.keys(l).filter(id=>byId[id]&&!l[id].ok&&UI.types.includes(byId[id].type)&&(!ownValue(DB.sched,id)||ownValue(DB.sched,id).due<=now)); }
 function dueMastered(){ const now=Date.now(), l=latestPerId();
-  return Object.keys(l).filter(id=>byId[id]&&l[id].ok&&DB.sched[id]&&DB.sched[id].streak>=DB.coach.mastery&&DB.sched[id].due<=now&&UI.types.includes(byId[id].type)); }
-function unseenIds(){ const l=latestPerId(); return QUESTIONS.filter(q=>UI.types.includes(q.type)&&!l[q.id]).map(q=>q.id); }
+  return Object.keys(l).filter(id=>byId[id]&&l[id].ok&&ownValue(DB.sched,id)&&ownValue(DB.sched,id).streak>=DB.coach.mastery&&ownValue(DB.sched,id).due<=now&&UI.types.includes(byId[id].type)); }
+function unseenIds(){ const l=latestPerId(); return QUESTIONS.filter(q=>UI.types.includes(q.type)&&!ownValue(l,q.id)).map(q=>q.id); }
 function todayMin(){ const k=dayKey(Date.now()); const ts=DB.log.filter(e=>dayKey(e.t)===k).map(e=>e.t).sort((a,b)=>a-b);
   let m=0; for(let i=1;i<ts.length;i++){ m+=Math.min(3,(ts[i]-ts[i-1])/60000); } return Math.round(m); }
 function coachOnAnswer(q, ok){
@@ -428,7 +463,7 @@ function planHTML(){
   return `<div class="plan"><h4>🧭 教练给你的下一步顺序</h4><ol>
     <li><b>清到期错题 ${r.dw} 道</b>——每道写"正确说法＋干扰项错在哪"两行；错因三分类。</li>
     <li><b>摸底未做 ${r.un} 道</b>——摸底一遍快速拿分，客观题蒙对也有基线分。</li>
-    ${N_SUBJECT?`<li><b>简答 ${subjLeft} 道骨架默写</b>——0% 蒙对率；骨架＋关键词，不逐字背。</li>`:""}
+    ${MEMO_ENABLED?`<li><b>简答 ${subjLeft} 道骨架默写</b>——0% 蒙对率；骨架＋关键词，不逐字背。</li>`:""}
     <li><b>已掌握保鲜</b>——按 ${I.join("/")} 天间隔重现，防遗忘。</li>
   </ol></div>`;
 }
@@ -452,8 +487,8 @@ function refreshSide(){
   $("fabN").textContent = st.attempts;
   $("mPractice").classList.toggle("on", UI.mode==="practice");
   $("mExam").classList.toggle("on", UI.mode==="exam");
-  $("mMemo").classList.toggle("on", UI.mode==="memo");
-  const memoOn = UI.mode==="memo" && N_SUBJECT>0;
+  $("mMemo").classList.toggle("on", MEMO_ENABLED && UI.mode==="memo");
+  const memoOn = MEMO_ENABLED && UI.mode==="memo";
   $("typeChips").innerHTML = memoOn? `<span class="chip on">锁定简答 ${N_SUBJECT} 题</span>` : Object.keys(TYPE_NAME).map(t=>{
     const n=QUESTIONS.filter(q=>q.type===t).length; if(!n) return "";
     return `<button class="chip ${UI.types.includes(t)?"on":""}" data-ty="${t}">${TYPE_NAME[t]} ${n}</button>`;
@@ -478,8 +513,8 @@ function poolIds(){
   let list = QUESTIONS.filter(q=>UI.types.includes(q.type));
   if(UI.chapter!=null) list=list.filter(q=>q.chapter===UI.chapter);
   const latest = latestPerId();
-  if(UI.scope==="unseen") list=list.filter(q=>!latest[q.id]);
-  if(UI.scope==="wrong") list=list.filter(q=>latest[q.id]&&!latest[q.id].ok);
+  if(UI.scope==="unseen") list=list.filter(q=>!ownValue(latest,q.id));
+  if(UI.scope==="wrong") list=list.filter(q=>ownValue(latest,q.id)&&!latest[q.id].ok);
   if(UI.scope==="marked") list=list.filter(q=>DB.marks.includes(q.id));
   return list.map(q=>q.id);
 }
@@ -487,17 +522,18 @@ function poolIds(){
 /* ---------- 会话 ---------- */
 function startSession(ids, mode){
   if(!ids.length){ toast("当前筛选下没有题目"); return; }
-  UI.mode=mode; UI.screen="quiz";
-  S={ order:ids, cur:0, answers:{}, mode, submitted:false, startedAt:Date.now() };
+  UI.mode=(MEMO_ENABLED || mode!=="memo")?mode:"practice"; UI.screen="quiz";
+  S={ order:ids, cur:0, answers:Object.create(null), mode:UI.mode, submitted:false, startedAt:Date.now() };
   DB.progress=S; persist(); renderQuiz();
 }
 function saveProgress(){ DB.progress = (S && !S.submitted)? S : null; persist(); }
-function getAns(id){ return S.answers[id] || (S.answers[id]={sel:[],text:"",revealed:false,ok:null}); }
+function getAns(id){ return ownValue(S.answers,id) || (S.answers[id]={sel:[],text:"",revealed:false,ok:null}); }
 function isCorrect(q,a){
   if(q.type==="subject") return a.ok;
   if(q.type==="judge") return a.sel.length===1 && ((a.sel[0]==="T")===(q.answer[0]==="T"));
-  const x=[...a.sel].sort().join(""), y=[...q.answer].sort().join("");
-  return x===y && x.length>0;
+  if(a.sel.length!==q.answer.length || !a.sel.length) return false;
+  const selected=new Set(a.sel), expected=new Set(q.answer);
+  return [...selected].every(k=>expected.has(k)) && [...expected].every(k=>selected.has(k));
 }
 function reveal(q){
   const a=getAns(q.id);
@@ -532,7 +568,7 @@ function submitExam(){
 }
 
 /* ---------- 渲染 ---------- */
-function render(){ refreshSide(); if(UI.mode==="memo"&&N_SUBJECT>0){ if(UI.screen==="memo"&&MS) renderMemo(); else renderMemoHome(); return; } if(UI.screen==="quiz"&&S&&!S.submitted) renderQuiz(); else if(UI.screen==="result") renderResult(S.lastOk); else renderHome(); }
+function render(){ if(!MEMO_ENABLED && UI.mode==="memo"){UI.mode="practice";MS=null;if(UI.screen==="memo")UI.screen="home";} refreshSide(); if(MEMO_ENABLED&&UI.mode==="memo"){ if(UI.screen==="memo"&&MS) renderMemo(); else renderMemoHome(); return; } if(UI.screen==="quiz"&&S&&!S.submitted) renderQuiz(); else if(UI.screen==="result") renderResult(S.lastOk); else renderHome(); }
 function renderHome(){
   UI.screen="home";
   const st=stats(); const latest=latestPerId();
@@ -565,7 +601,7 @@ function renderHome(){
   $("hWrong").onclick=()=>startSession(wrongIds(), "practice");
   $("hRec").onclick=openDrawer;
 }
-function resume(){ S=DB.progress; if(!S){toast("没有可继续的进度");return;} UI.mode=S.mode; UI.screen="quiz"; renderQuiz(); }
+function resume(){ S=DB.progress; if(!S){toast("没有可继续的进度");return;} UI.mode=(MEMO_ENABLED || S.mode!=="memo")?S.mode:"practice"; S.mode=UI.mode; UI.screen="quiz"; renderQuiz(); }
 function renderQuiz(){
   UI.screen="quiz";
   const q=byId[S.order[S.cur]], a=getAns(q.id);
@@ -605,7 +641,7 @@ function renderQuiz(){
         extra=`<div style="margin-top:6px;font-size:13px">${missed.length?`漏选：<b style="color:var(--err)">${esc(missed.join("、"))}</b>　`:""}${wrongSel.length?`错选：<b style="color:var(--err)">${esc(wrongSel.join("、"))}</b>`:""}</div>`;
       }
       const srcLine=q.sources?`<div style="margin-top:6px;color:var(--ink3);font-size:12px">出处：${esc(q.sources)}${q.chapterTitle?" · "+esc(q.chapterTitle):""}</div>`:"";
-      const noteUI=NOTES?`<div style="margin-top:10px;border-top:1px dashed var(--line2);padding-top:8px"><div style="font-size:12px;color:var(--ink3);margin-bottom:5px">修复笔记：正确说法＋干扰项错在哪（两行）</div><textarea id="noteTa" style="min-height:64px" placeholder="例：正确说法是…；干扰项错在…">${esc((DB.notes&&DB.notes[q.id]&&DB.notes[q.id].text)||"")}</textarea><div class="navrow" style="margin-top:6px"><button class="btn ghost" id="noteSave" style="padding:6px 12px;font-size:12px">保存笔记</button></div></div>`:"";
+      const noteUI=NOTES?`<div style="margin-top:10px;border-top:1px dashed var(--line2);padding-top:8px"><div style="font-size:12px;color:var(--ink3);margin-bottom:5px">修复笔记：正确说法＋干扰项错在哪（两行）</div><textarea id="noteTa" style="min-height:64px" placeholder="例：正确说法是…；干扰项错在…">${esc((ownValue(DB.notes,q.id)||{}).text||"")}</textarea><div class="navrow" style="margin-top:6px"><button class="btn ghost" id="noteSave" style="padding:6px 12px;font-size:12px">保存笔记</button></div></div>`:"";
       fb=`<div class="fb ${good?"good":"bad"}"><b class="hd">${good?"✅ 回答正确":"❌ 回答错误"}　正确答案：${esc(q.answerText)}</b>${esc(q.explanation||"")}${extra}${srcLine}${noteUI}</div>`;
     }
   }
@@ -643,7 +679,7 @@ function renderQuiz(){
   if($("subjReveal")) $("subjReveal").onclick=()=>{ a.text=$("subjTa").value; reveal(q); renderQuiz(); };
   if($("selfOk")) $("selfOk").onclick=()=>{ a.ok=true; logAnswer(q,true,[],a.text); saveProgress(); renderQuiz(); maybeAutoAdvance(); };
   if($("selfNo")) $("selfNo").onclick=()=>{ a.ok=false; logAnswer(q,false,[],a.text); saveProgress(); renderQuiz(); maybeAutoAdvance(); };
-  if($("noteSave")) $("noteSave").onclick=()=>{ DB.notes=DB.notes||{}; DB.notes[q.id]={text:$("noteTa").value,last:Date.now()}; persist(); toast("修复笔记已保存"); };
+  if($("noteSave")) $("noteSave").onclick=()=>{ DB.notes=idMap(DB.notes); DB.notes[q.id]={text:$("noteTa").value,last:Date.now()}; persist(); toast("修复笔记已保存"); };
   bindStrip();
   renderSheet();
 }
@@ -679,7 +715,7 @@ function reviewQueues(){
   const dueWrong=[], learning=[], masterDue=[];
   for(const id of Object.keys(latest)){
     const q=byId[id]; if(!q) continue;
-    const s=DB.sched[id], e=latest[id];
+    const s=ownValue(DB.sched,id), e=latest[id];
     if(!e.ok){ dueWrong.push({id, seen:s?s.seen:1, overdue:s?Math.max(0,Math.floor((now-s.due)/DAY)):null, last:e.t}); }
     else if(s && s.streak<DB.coach.mastery){ learning.push({id, streak:s.streak, dueIn:Math.max(0,Math.ceil((s.due-now)/DAY)), seen:s.seen}); }
     else if(s && s.streak>=DB.coach.mastery && s.due<=now){ masterDue.push({id, seen:s.seen, overdue:Math.max(0,Math.floor((now-s.due)/DAY))}); }
@@ -703,7 +739,7 @@ function renderDrawer(){
         <div class="stat acc"><b>${st.distinct?(st.acc*100).toFixed(1)+"%":"–"}</b><span>当前正确率</span></div>
         <div class="stat cov"><b>${st.distinct}/${TOTAL}</b><span>覆盖题数</span></div>
         <div class="stat att"><b>${st.attempts}</b><span>累计题次</span></div></div>
-      <div class="note" style="margin:10px 0 0">🧠 简答速记：过关 <b>${memoDone()}/${N_SUBJECT}</b> · 待保鲜 <b>${memoDueN()}</b>（独立进度，不计入正确率）</div>
+      ${MEMO_ENABLED?`<div class="note" style="margin:10px 0 0">🧠 简答速记：过关 <b>${memoDone()}/${N_SUBJECT}</b> · 待保鲜 <b>${memoDueN()}</b>（独立进度，不计入正确率）</div>`:""}
       <div class="bar-row"><div class="lab"><span>累计正确率（含重复作答）</span><b>${Math.round(st.cumAcc*100)}%</b></div><div class="bar"><i style="width:${st.cumAcc*100}%;background:var(--dom2)"></i></div></div>
       <h3 style="font-size:11px;letter-spacing:2px;color:var(--ink3);margin:16px 0 10px">分题型正确率</h3>
       ${Object.keys(TYPE_NAME).map(t=>{const b=st.byType[t];if(!b.n)return "";const p=b.ok/b.n;
@@ -725,7 +761,7 @@ function renderDrawer(){
   } else if(UI.tab==="wrong"){
     const w=wrongIds();
     h = w.length? `<div class="navrow" style="margin:0 0 14px"><button class="btn warn" id="dWrong">🎯 重刷这 ${w.length} 道</button></div>
-        <div class="loglist">${w.map(id=>{const q=byId[id],e=latest[id];const nt=DB.notes&&DB.notes[id];
+        <div class="loglist">${w.map(id=>{const q=byId[id],e=latest[id];const nt=ownValue(DB.notes,id);
           return `<div class="logitem"><span class="s"><b>#${q.num}</b> ${esc(q.stem.slice(0,44))}${nt&&nt.text?`<br><span style="color:var(--ink3);font-size:11px">笔记：${esc(nt.text.slice(0,60))}</span>`:""}</span><span class="r no">✗</span></div>`;}).join("")}</div>`
       : `<div class="empty">当前没有错题。保持。</div>`;
   } else if(UI.tab==="repeat"){
@@ -769,8 +805,8 @@ let clearBackup=null;
 function clearAll(){
   if(!confirm("清空本浏览器全部刷题记录？（可撤销）"))return;
   clearBackup=JSON.stringify(DB);
-  DB={log:[],sessions:[],marks:[],progress:null,coach:{...COACH_DEFAULT},sched:{},feed:[],lastCoachMsg:null,memo:{},notes:{}}; persist(); refreshSide(); renderDrawer();
-  toast("已清空", "撤销", ()=>{ if(clearBackup){DB=JSON.parse(clearBackup);clearBackup=null;persist();refreshSide();renderDrawer();toast("已恢复");} });
+  DB=normalizeState({log:[],sessions:[],marks:[],progress:null,coach:{...COACH_DEFAULT},sched:{},feed:[],lastCoachMsg:null,memo:{},notes:{}}); persist(); refreshSide(); renderDrawer();
+  toast("已清空", "撤销", ()=>{ if(clearBackup){DB=normalizeState(JSON.parse(clearBackup));clearBackup=null;persist();refreshSide();renderDrawer();toast("已恢复");} });
 }
 $("importFile").onchange=e=>{
   const f=e.target.files[0]; if(!f)return;
@@ -782,8 +818,8 @@ $("importFile").onchange=e=>{
       let add=0; for(const x of d.log){ const k=x.t+"|"+x.id; if(!seen.has(k)){DB.log.push(x);seen.add(k);add++;} }
       DB.log.sort((a,b)=>a.t-b.t);
       DB.marks=[...new Set([...DB.marks,...(d.marks||[])])];
-      DB.memo=DB.memo||{}; for(const [id,s] of Object.entries(d.memo||{})){ const cur=DB.memo[id]; if(!cur||(s.last||0)>(cur.last||0)) DB.memo[id]=s; }
-      DB.notes=DB.notes||{}; for(const [id,s] of Object.entries(d.notes||{})){ const cur=DB.notes[id]; if(!cur||(s.last||0)>(cur.last||0)) DB.notes[id]=s; }
+      DB.memo=mergeIdMap(DB.memo,d.memo);
+      DB.notes=mergeIdMap(DB.notes,d.notes);
       DB.sessions=[...(d.sessions||[]),...DB.sessions].slice(0,60);
       persist(); refreshSide(); renderDrawer(); toast(`导入合并 +${add} 条记录`);
     }catch(err){ toast("⚠️ 导入失败："+err.message); } };
@@ -798,8 +834,8 @@ function toast(msg, actLabel, actFn){
 
 /* ---------- 简答速记（为记住而考） ---------- */
 let MS = null; // {id,stage,inputs,text,mapSel,graded,showRef}
-const memoIds = ()=>QUESTIONS.filter(q=>q.type==="subject").map(q=>q.id);
-function memoGet(id){ return (DB.memo&&DB.memo[id]) || {stage:0,last:0,due:0}; }
+const memoIds = ()=>MEMO_ENABLED?QUESTIONS.filter(q=>q.type==="subject").map(q=>q.id):[];
+function memoGet(id){ return ownValue(DB.memo,id) || {stage:0,last:0,due:0}; }
 function memoDone(){ return memoIds().filter(id=>memoGet(id).stage>=3).length; }
 function memoDueN(){ const now=Date.now(); return memoIds().filter(id=>{const m=memoGet(id);return m.stage>=3&&m.due<=now;}).length; }
 function memoNorm(s){ return String(s??"").toLowerCase().replace(/[\s，。、；：！？""''（）()【】\[\]·—\-_,.;:!?'"《》<>\/\\|~～…＋+]/g,""); }
@@ -809,11 +845,12 @@ function memoOrder(){ const now=Date.now(); return memoIds().sort((a,b)=>{ const
   if(ka!==kb) return ka-kb;
   if(ka===0) return (A.stage-B.stage)||((A.last||0)-(B.last||0));
   return (A.due||0)-(B.due||0); }); }
-function startMemo(id,stage){ MS={id,stage:stage||Math.min(3,memoGet(id).stage+1),inputs:[],text:"",mapSel:{},graded:null,showRef:false}; UI.mode="memo"; UI.screen="memo"; render(); }
-function startMemoFirst(){ const ids=memoOrder(); if(!ids.length){toast("没有简答题");return;} const m=memoGet(ids[0]); startMemo(ids[0], m.stage>=3?3:m.stage+1); }
-function memoCollect(){ document.querySelectorAll(".memo-in").forEach(inp=>{MS.inputs[+inp.dataset.ki]=inp.value;}); const ta=$("memoTa"); if(ta) MS.text=ta.value; }
+function startMemo(id,stage){ if(!MEMO_ENABLED){MS=null;UI.mode="practice";UI.screen="home";render();return;} MS={id,stage:stage||Math.min(3,memoGet(id).stage+1),inputs:[],text:"",mapSel:{},graded:null,showRef:false}; UI.mode="memo"; UI.screen="memo"; render(); }
+function startMemoFirst(){ if(!MEMO_ENABLED)return; const ids=memoOrder(); if(!ids.length){toast("没有简答题");return;} const m=memoGet(ids[0]); startMemo(ids[0], m.stage>=3?3:m.stage+1); }
+function memoCollect(){ if(!MEMO_ENABLED||!MS)return; document.querySelectorAll(".memo-in").forEach(inp=>{MS.inputs[+inp.dataset.ki]=inp.value;}); const ta=$("memoTa"); if(ta) MS.text=ta.value; }
 function memoCheck(){
-  const q=byId[MS.id], a=MEMO[MS.id];
+  if(!MEMO_ENABLED||!MS)return;
+  const q=byId[MS.id], a=ownValue(MEMO,MS.id);
   let pass=false, miss=[], detail="";
   if(a.fmt==="map"){
     let ok=0; a.map.forEach((it,i)=>{ if(MS.mapSel[i]===it.cls) ok++; else miss.push(it.n+"→"+it.cls); });
@@ -839,13 +876,14 @@ function memoCheck(){
     detail="关键词命中 "+hits.length+"/"+a.kw.length+"（"+Math.round(cov*100)+"%）";
   }
   MS.graded={pass,miss,detail};
-  if(pass){ const m=DB.memo[MS.id]||(DB.memo[MS.id]={stage:0,last:0,due:0});
+  if(pass){ DB.memo=idMap(DB.memo); const m=ownValue(DB.memo,MS.id)||(DB.memo[MS.id]={stage:0,last:0,due:0});
     m.stage=Math.max(m.stage,MS.stage); m.last=Date.now(); m.due = MS.stage>=3? Date.now()+DAY : 0;
     persist(); refreshSide();
   }
   renderMemo();
 }
 function renderMemoHome(){
+  if(!MEMO_ENABLED){MS=null;UI.mode="practice";renderHome();return;}
   UI.screen="home";
   const now=Date.now(), ids=memoOrder(), done=memoDone(), due=memoDueN();
   $("main").innerHTML = `
@@ -856,7 +894,7 @@ function renderMemoHome(){
      <div class="note">速记进度独立保存：不进入作答日志、不影响正确率。关3 通过后 +1 天自动进入保鲜清单。</div>
    </div>
    <div class="card"><h3 style="margin:0 0 10px;font-size:13px">${N_SUBJECT} 题速记卡 · 按优先级排序</h3>
-     ${ids.map(id=>{const q=byId[id],a=MEMO[id],m=memoGet(id);
+     ${ids.map(id=>{const q=byId[id],a=ownValue(MEMO,id),m=memoGet(id);
        const badge = m.stage>=3? (m.due<=now? '<span class="r no">到期待保鲜</span>':'<span class="r ok">已过关</span>') : m.stage>0? `<span class="r" style="color:var(--warn)">关${m.stage}已过</span>` : '<span class="r" style="color:var(--ink3)">未开始</span>';
        return `<div class="logitem" style="align-items:flex-start"><span class="s" style="white-space:normal;min-width:0"><b>#${q.num}</b> ${esc(q.stem.slice(0,26))}<br><span style="color:var(--ink3);font-size:11.5px">口诀：${esc(a.mn)}</span></span><span style="display:flex;flex-direction:column;gap:6px;align-items:flex-end">${badge}<button class="btn ghost" data-mid="${esc(id)}" style="padding:5px 10px;font-size:12px">练这题</button></span></div>`;}).join("")}
    </div>`;
@@ -865,7 +903,8 @@ function renderMemoHome(){
   document.querySelectorAll("[data-mid]").forEach(b=>b.onclick=()=>{const id=b.dataset.mid;const m=memoGet(id);startMemo(id, m.stage>=3?3:m.stage+1);});
 }
 function renderMemo(){
-  const q=byId[MS.id], a=MEMO[MS.id];
+  if(!MEMO_ENABLED||!MS){MS=null;UI.mode="practice";renderHome();return;}
+  const q=byId[MS.id], a=ownValue(MEMO,MS.id);
   const stageName=["","关1 · 填骨架","关2 · 看口诀写要点","关3 · 看题干默写"][MS.stage];
   let body="";
   if(a.fmt==="map"){
@@ -920,7 +959,7 @@ $("typeChips").onclick=e=>{const b=e.target.closest("[data-ty]");if(!b)return;co
 $("scopeChips").onclick=e=>{const b=e.target.closest("[data-sc]");if(!b)return;UI.scope=b.dataset.sc;refreshSide();if(UI.screen==="home")renderHome();};
 $("chChips").onclick=e=>{const b=e.target.closest("[data-ch]");if(!b)return;UI.chapter=b.dataset.ch===""?null:+b.dataset.ch;refreshSide();if(UI.screen==="home")renderHome();};
 $("cChapter").onclick=()=>{const ids=poolIds();if(ids.length)startSession(ids,UI.mode==="memo"?"practice":UI.mode);else toast("本章当前筛选下没有题目");};
-$("startBtn").onclick=()=>{ if(UI.mode==="memo"&&N_SUBJECT>0) startMemoFirst(); else startSession(poolIds(),UI.mode); };
+$("startBtn").onclick=()=>{ if(MEMO_ENABLED&&UI.mode==="memo") startMemoFirst(); else startSession(poolIds(),UI.mode); };
 $("resumeBtn").onclick=resume;
 $("wrongBtn").onclick=()=>startSession(wrongIds(),"practice");
 $("fab").onclick=openDrawer; $("mobRec").onclick=openDrawer;

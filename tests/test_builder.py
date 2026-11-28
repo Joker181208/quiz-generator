@@ -31,6 +31,16 @@ def embedded_questions(html):
     return json.loads(match.group(1))
 
 
+def embedded_memo(html):
+    match = re.search(r"^const MEMO = (.*);$", html, re.MULTILINE)
+    if not match:
+        raise AssertionError("generated HTML has no MEMO assignment")
+    expression = match.group(1)
+    if expression.startswith("JSON.parse(") and expression.endswith(")"):
+        return json.loads(json.loads(expression[len("JSON.parse(") : -1]))
+    return json.loads(expression)
+
+
 class BuilderTest(unittest.TestCase):
     def test_build_local_embeds_bank_and_title(self):
         bank, cfg = load_fixtures()
@@ -192,9 +202,7 @@ class BuilderTest(unittest.TestCase):
         html = build_quiz.build(bank, cfg, "local")
         self.assertIn("const SEED = [];", html)
         self.assertIn("const SEED_TS = 0;", html)
-        memo_match = re.search(r"^const MEMO = (.*);$", html, re.MULTILINE)
-        self.assertIsNotNone(memo_match)
-        memo = json.loads(memo_match.group(1))
+        memo = embedded_memo(html)
         self.assertEqual(list(memo), ["demo-subject-001"])
         self.assertEqual(memo["demo-subject-001"]["fmt"], "text")
         self.assertEqual(
@@ -204,7 +212,7 @@ class BuilderTest(unittest.TestCase):
 
         cfg["enable_memo"] = False
         disabled = build_quiz.build(bank, cfg, "local")
-        self.assertIn("const MEMO = {};", disabled)
+        self.assertEqual(embedded_memo(disabled), {})
         self.assertIn("const ENABLE_MEMO = false;", disabled)
         self.assertIn('if(!ENABLE_MEMO || !N_SUBJECT) $("mMemo").style.display="none";', disabled)
 
@@ -298,6 +306,244 @@ class BuilderTest(unittest.TestCase):
             self.assertEqual(result.stderr, "")
             self.assertIn("示例认证", output.read_text(encoding="utf-8"))
             self.assertEqual((output.parent / "quiz_v1备份.html").read_text(encoding="utf-8"), "previous")
+
+
+DOM_STUB = r"""
+const assert = require("node:assert/strict");
+const elements = new Map();
+let created = 0;
+function makeElement(id){
+  const classes = new Set();
+  return {
+    id, style:{}, dataset:{}, innerHTML:"", textContent:"", value:"", disabled:false, onclick:null,
+    classList:{
+      add:c=>classes.add(c), remove:c=>classes.delete(c), contains:c=>classes.has(c),
+      toggle:(c,on)=>on?classes.add(c):classes.delete(c)
+    },
+    appendChild(){}, before(){}, remove(){}, querySelectorAll(){return [];},
+    click(){ if(this.onclick) this.onclick(); }
+  };
+}
+function element(id){
+  if(!elements.has(id)) elements.set(id, makeElement(id));
+  return elements.get(id);
+}
+const document = {
+  getElementById:element,
+  querySelector:selector=>selector===".app"?element("app"):null,
+  querySelectorAll:()=>[],
+  createElement:tag=>makeElement(`created-${++created}-${tag}`),
+  addEventListener(){},
+  body:{prepend(){}}
+};
+const stored = new Map();
+const localStorage = {
+  getItem:key=>stored.has(key)?stored.get(key):null,
+  setItem:(key,value)=>stored.set(key,String(value))
+};
+const location = {protocol:"file:"};
+const navigator = {onLine:true};
+const window = {addEventListener(){}};
+const confirm = ()=>true;
+function setInterval(){ return 0; }
+function setTimeout(){ return 0; }
+function clearTimeout(){}
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "Node.js is required for template runtime tests")
+class TemplateRuntimeTest(unittest.TestCase):
+    def run_template(self, html, assertions):
+        match = re.search(r"<script>(.*?)</script>", html, re.DOTALL)
+        self.assertIsNotNone(match, "generated HTML has no script block")
+        source = DOM_STUB + "\n" + match.group(1) + "\n" + assertions
+        result = subprocess.run(
+            [shutil.which("node"), "-"],
+            input=source,
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+        )
+
+    def test_local_reload_preserves_coach_settings(self):
+        bank, cfg = load_fixtures()
+        html = build_quiz.build(bank, cfg)
+        self.run_template(
+            html,
+            """
+DB.coach.budget=180;
+DB.coach.mastery=4;
+persist();
+DB=load();
+assert.equal(DB.coach.budget,180);
+assert.equal(DB.coach.mastery,4);
+""",
+        )
+
+    def test_reserved_ids_work_in_lookups_sessions_and_unseen_scope(self):
+        bank, cfg = load_fixtures()
+        reserved = ["constructor", "__proto__", "toString", "hasOwnProperty"]
+        for index, question_id in zip((0, 1, 2, 5), reserved):
+            bank["questions"][index]["id"] = question_id
+        html = build_quiz.build(bank, cfg)
+        self.run_template(
+            html,
+            """
+UI.scope="unseen";
+assert.deepEqual([...poolIds()].sort(), QUESTIONS.map(q=>q.id).sort());
+assert.equal(Object.getPrototypeOf(stats().days),null);
+for(const id of RESERVED_IDS){
+  const q=QUESTIONS.find(item=>item.id===id);
+  startSession([id],"practice");
+  assert.ok($("main").innerHTML.includes(q.stem), `session failed for ${id}`);
+  renderHome();
+}
+""".replace("RESERVED_IDS", json.dumps(reserved)),
+        )
+
+    def test_reserved_id_schedule_and_notes_writes_do_not_change_prototypes(self):
+        bank, cfg = load_fixtures()
+        bank["questions"][0]["id"] = "__proto__"
+        html = build_quiz.build(bank, cfg)
+        self.run_template(
+            html,
+            """
+const id="__proto__", q=QUESTIONS[0];
+coachOnAnswer(q,true);
+assert.ok(Object.hasOwn(DB.sched,id));
+assert.equal(DB.sched[id].seen,1);
+startSession([id],"practice");
+reveal(q);
+renderQuiz();
+$("noteTa").value="保留字笔记";
+$("noteSave").onclick();
+assert.ok(Object.hasOwn(DB.notes,id));
+assert.equal(DB.notes[id].text,"保留字笔记");
+DB=load();
+assert.ok(Object.hasOwn(DB.sched,id));
+assert.equal(DB.sched[id].seen,2);
+assert.ok(Object.hasOwn(DB.notes,id));
+assert.equal(DB.notes[id].text,"保留字笔记");
+assert.equal(Object.prototype.seen,undefined);
+assert.equal(Object.prototype.text,undefined);
+""",
+        )
+
+    def test_reserved_subject_ids_read_and_write_memo_progress_safely(self):
+        for question_id in ("__proto__", "constructor"):
+            with self.subTest(question_id=question_id):
+                bank, cfg = load_fixtures()
+                subject = next(q for q in bank["questions"] if q["type"] == "subject")
+                subject["id"] = question_id
+                html = build_quiz.build(bank, cfg)
+                self.run_template(
+                    html,
+                    """
+const id=RESERVED_ID, q=QUESTIONS.find(item=>item.type==="subject");
+assert.equal(memoGet(id).stage,0);
+startMemo(id,1);
+MS.inputs=[q.answerText];
+memoCheck();
+assert.equal(MS.graded.pass,true);
+assert.ok(Object.hasOwn(DB.memo,id));
+assert.equal(DB.memo[id].stage,1);
+DB=load();
+assert.ok(Object.hasOwn(DB.memo,id));
+assert.equal(DB.memo[id].stage,1);
+assert.equal(Object.getPrototypeOf(DB.memo),null);
+assert.equal(Object.prototype.stage,undefined);
+assert.equal(Object.stage,undefined);
+""".replace("RESERVED_ID", json.dumps(question_id)),
+                )
+
+    def test_cloud_merge_preserves_reserved_id_entries_without_inherited_values(self):
+        bank, cfg = load_fixtures()
+        html = build_quiz.build(bank, cfg, "cloud")
+        self.run_template(
+            html,
+            """
+const server={log:[],sessions:[],marks:[],sched:{},memo:{},notes:{},coach:{...COACH_DEFAULT}};
+const local={
+  ...server,
+  sched:JSON.parse('{"__proto__":{"last":20,"seen":2},"constructor":{"last":30,"seen":3}}'),
+  memo:JSON.parse('{"__proto__":{"last":40,"stage":1},"constructor":{"last":50,"stage":2}}'),
+  notes:JSON.parse('{"__proto__":{"last":60,"text":"proto"},"constructor":{"last":70,"text":"ctor"}}')
+};
+const merged=mergeState(server,local);
+for(const name of ["sched","memo","notes"]){
+  assert.ok(Object.hasOwn(merged[name],"__proto__"), `${name} lost __proto__`);
+  assert.ok(Object.hasOwn(merged[name],"constructor"), `${name} lost constructor`);
+  assert.equal(Object.getPrototypeOf(merged[name]),null);
+}
+assert.equal(merged.sched.__proto__.last,20);
+assert.equal(merged.sched.constructor.last,30);
+assert.equal(merged.memo.__proto__.last,40);
+assert.equal(merged.memo.constructor.last,50);
+assert.equal(merged.notes.__proto__.text,"proto");
+assert.equal(merged.notes.constructor.text,"ctor");
+server.sched=JSON.parse('{"constructor":{"last":40,"seen":9}}');
+assert.equal(mergeState(server,local).sched.constructor.last,40);
+""",
+        )
+
+    def test_multi_select_uses_equal_counts_and_mutual_set_containment(self):
+        bank, cfg = load_fixtures()
+        html = build_quiz.build(bank, cfg)
+        self.run_template(
+            html,
+            """
+const q={type:"multi",answer:["A","BC"]};
+assert.equal(isCorrect(q,{sel:["A","BC"]}),true);
+assert.equal(isCorrect(q,{sel:["BC","A"]}),true);
+assert.equal(isCorrect(q,{sel:["AB","C"]}),false);
+assert.equal(isCorrect(q,{sel:["A"]}),false);
+assert.equal(isCorrect(q,{sel:[]}),false);
+""",
+        )
+
+    def test_disabled_memo_hides_entry_plan_stats_and_runtime_branches(self):
+        bank, cfg = load_fixtures()
+        cfg["enable_memo"] = False
+        html = build_quiz.build(bank, cfg)
+        self.run_template(
+            html,
+            """
+assert.equal($("mMemo").style.display,"none");
+assert.ok(!$("main").innerHTML.includes("骨架默写"));
+openDrawer();
+assert.ok(!$("dBody").innerHTML.includes("简答速记"));
+$("mMemo").onclick();
+assert.equal(UI.mode,"practice");
+startMemoFirst();
+assert.equal(UI.mode,"practice");
+UI.mode="memo";
+render();
+assert.equal(UI.mode,"practice");
+assert.ok(!$("main").innerHTML.includes("简答速记"));
+""",
+        )
+
+    def test_enabled_memo_keeps_entry_plan_stats_and_runtime(self):
+        bank, cfg = load_fixtures()
+        html = build_quiz.build(bank, cfg)
+        self.run_template(
+            html,
+            """
+assert.notEqual($("mMemo").style.display,"none");
+assert.ok($("main").innerHTML.includes("骨架默写"));
+openDrawer();
+assert.ok($("dBody").innerHTML.includes("简答速记"));
+startMemoFirst();
+assert.equal(UI.mode,"memo");
+assert.ok($("main").innerHTML.includes("速记"));
+""",
+        )
 
 
 if __name__ == "__main__":

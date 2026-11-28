@@ -61,8 +61,8 @@ CLOUD_SIDEFOOT = (
 
 LOCAL_STORAGE_BLOCK = """let DB = load();
 function load(){
-  const base = {log:[],sessions:[],marks:[],progress:null,coach:{...COACH_DEFAULT},sched:{},feed:[],lastCoachMsg:null,memo:{},notes:{}};
-  try{ const r=localStorage.getItem(LS); if(r){const d=JSON.parse(r); const m=Object.assign(base,d); m.coach=Object.assign({...COACH_DEFAULT},d.coach||{}); return m;} }catch(e){}
+  const base = normalizeState({log:[],sessions:[],marks:[],progress:null,coach:{...COACH_DEFAULT},sched:{},feed:[],lastCoachMsg:null,memo:{},notes:{}});
+  try{ const r=localStorage.getItem(LS); if(r){const d=JSON.parse(r); return normalizeState({...base,...d});} }catch(e){}
   base.log = JSON.parse(JSON.stringify(SEED)); return base;
 }
 function persist(){ try{ localStorage.setItem(LS, JSON.stringify(DB)); }catch(e){ toast("⚠️ 本地存储写入失败（可能已满）"); } }"""
@@ -70,12 +70,12 @@ function persist(){ try{ localStorage.setItem(LS, JSON.stringify(DB)); }catch(e)
 CLOUD_STORAGE_BLOCK = """const SITE_URL = __SITE_URL__;
 const CACHE_KEY = __CACHE_KEY__;
 let DB = null; let SERVER_VERSION = 0; let SYNC = 'boot'; let syncTimer = null;
-function defaultState(){ return {log:JSON.parse(JSON.stringify(SEED)),sessions:[],marks:[],progress:null,coach:{...COACH_DEFAULT},sched:{},feed:[],lastCoachMsg:null,memo:{},notes:{}}; }
-function readCache(){ try{ const r=localStorage.getItem(CACHE_KEY); return r? JSON.parse(r): null; }catch(e){ return null; } }
+function defaultState(){ return normalizeState({log:JSON.parse(JSON.stringify(SEED)),sessions:[],marks:[],progress:null,coach:{...COACH_DEFAULT},sched:{},feed:[],lastCoachMsg:null,memo:{},notes:{}}); }
+function readCache(){ try{ const r=localStorage.getItem(CACHE_KEY); return r? normalizeState(JSON.parse(r)): null; }catch(e){ return null; } }
 function writeCache(){ try{ localStorage.setItem(CACHE_KEY, JSON.stringify(DB)); }catch(e){} }
 function mergeState(server, local){
-  if(!server) return local || defaultState();
-  const base = JSON.parse(JSON.stringify(server));
+  if(!server) return normalizeState(local || defaultState());
+  const base = normalizeState(JSON.parse(JSON.stringify(server)));
   const have = new Set((base.log||[]).map(e=>e.t+'|'+e.id));
   for(const e of (local?.log||[])){ const k=e.t+'|'+e.id; if(!have.has(k)){ base.log.push(e); have.add(k); } }
   base.log.sort((a,b)=>a.t-b.t);
@@ -83,14 +83,10 @@ function mergeState(server, local){
   const sm = new Map((base.sessions||[]).map(s=>[s.t,s]));
   for(const s of (local?.sessions||[])) if(!sm.has(s.t)) base.sessions.push(s);
   base.sessions = (base.sessions||[]).sort((a,b)=>b.t-a.t).slice(0,60);
-  base.sched = base.sched || {};
-  for(const [id,s] of Object.entries(local?.sched||{})){ const cur=base.sched[id]; if(!cur || (s.last||0)>(cur.last||0)) base.sched[id]=s; }
-  base.memo = base.memo || {};
-  for(const [id,s] of Object.entries(local?.memo||{})){ const cur=base.memo[id]; if(!cur || (s.last||0)>(cur.last||0)) base.memo[id]=s; }
-  base.notes = base.notes || {};
-  for(const [id,s] of Object.entries(local?.notes||{})){ const cur=base.notes[id]; if(!cur || (s.last||0)>(cur.last||0)) base.notes[id]=s; }
-  if(local?.progress && (!base.progress || (local.progress.startedAt||0)>(base.progress.startedAt||0))) base.progress=local.progress;
-  base.coach = Object.assign({...COACH_DEFAULT}, base.coach||{});
+  base.sched = mergeIdMap(base.sched, local?.sched);
+  base.memo = mergeIdMap(base.memo, local?.memo);
+  base.notes = mergeIdMap(base.notes, local?.notes);
+  if(local?.progress && (!base.progress || (local.progress.startedAt||0)>(base.progress.startedAt||0))) base.progress=normalizeProgress(local.progress);
   base.feed = base.feed || []; base.lastCoachMsg = base.lastCoachMsg || null;
   return base;
 }
@@ -262,11 +258,12 @@ def build(bank: dict, config: dict, mode: str = "local") -> str:
         sidefoot = LOCAL_SIDEFOOT
         boot = "render();"
 
+    memo_json = _script_json(memo if config["enable_memo"] else {})
     replacements = {
         "__QUESTIONS__": _script_json(questions),
         "__SEED__": "[]",
         "__SEED_TS__": "0",
-        "__MEMO__": _script_json(memo if config["enable_memo"] else {}),
+        "__MEMO__": _script_json(memo_json),
         "__ENABLE_MEMO__": "true" if config["enable_memo"] else "false",
         "__EXAM_TS__": _script_json(config["exam_iso"]),
         "__EXAM_LABEL__": _script_json(config["exam_label"]),
