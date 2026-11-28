@@ -41,9 +41,14 @@
     }
   }
 
+  function storageKey() {
+    return typeof CACHE_KEY === "string" ? CACHE_KEY : LS;
+  }
+
   function resetQuiz() {
     localStorage.removeItem(LS);
-    DB = load();
+    if (typeof CACHE_KEY === "string") localStorage.removeItem(CACHE_KEY);
+    DB = typeof load === "function" ? load() : defaultState();
     DB.coach.auto = false;
     DB.coach.sound = false;
     S = null;
@@ -78,6 +83,7 @@
       wrongSingle: singles[1]?.id,
       multi: questions.find(question => question.type === "multi")?.id,
       judge: questions.find(question => question.type === "judge")?.id,
+      subject: questions.find(question => question.type === "subject")?.id,
     };
   }
 
@@ -166,18 +172,22 @@
         ok: answer.ok,
         latest: latest && { id: latest.id, ok: latest.ok, mode: latest.mode },
         feedback: document.querySelector(".fb.bad")?.textContent.includes("回答错误") || false,
+        retryOrder: S.order,
+        retryIsFresh: S.order.length === 1 && S.order[0] === id && !answer.revealed && answer.ok === null,
       };
-      const pass = answer.revealed === true
-        && answer.ok === false
+      const pass = answer.revealed === false
+        && answer.ok === null
         && latest?.id === id
         && latest.ok === false
         && latest.mode === "practice"
-        && actual.feedback;
+        && actual.retryIsFresh;
       record(output, "practice_wrong_answer_grades_and_logs", pass, actual, {
-        revealed: true,
-        ok: false,
+        revealed: false,
+        ok: null,
         latest: { id, ok: false, mode: "practice" },
-        feedback: true,
+        feedback: false,
+        retryOrder: [id],
+        retryIsFresh: true,
       });
     });
 
@@ -238,6 +248,73 @@
       });
     });
 
+    attempt(results, "exam_subject_is_silent_before_submit", output => {
+      resetQuiz();
+      if (!roles.subject) {
+        record(output, "exam_subject_is_silent_before_submit", true, { skipped: "no subject questions" }, "subject coverage when available");
+        return;
+      }
+      const id = requiredId(roles, "subject");
+      const question = byId[id];
+      startSession([id], "exam");
+      const textarea = document.getElementById("subjTa");
+      textarea.value = "考试中的简答草稿";
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+      const actual = {
+        logs: DB.log.length,
+        sessions: DB.sessions.length,
+        hasReference: $("main").textContent.includes(question.answerText),
+        hasRevealButton: !!document.getElementById("subjReveal"),
+        hasSelfGradeButton: !!document.getElementById("selfOk") || !!document.getElementById("selfNo"),
+        submitted: S.submitted,
+      };
+      const pass = actual.logs === 0
+        && actual.sessions === 0
+        && !actual.hasReference
+        && !actual.hasRevealButton
+        && !actual.hasSelfGradeButton
+        && !actual.submitted;
+      record(output, "exam_subject_is_silent_before_submit", pass, actual, {
+        logs: 0, sessions: 0, hasReference: false, hasRevealButton: false,
+        hasSelfGradeButton: false, submitted: false,
+      });
+    });
+
+    attempt(results, "exam_subject_review_records_self_grade_once", output => {
+      if (!roles.subject) {
+        record(output, "exam_subject_review_records_self_grade_once", true, { skipped: "no subject questions" }, "subject coverage when available");
+        return;
+      }
+      if (!S || S.mode !== "exam" || S.submitted) throw new Error("silent subject exam was not prepared");
+      const id = requiredId(roles, "subject");
+      submitExam();
+      submitExam();
+      reviewExam(id);
+      document.getElementById("selfOk").click();
+      document.getElementById("selfNo").click();
+      const logs = DB.log.filter(entry => entry.id === id);
+      const actual = {
+        logCount: logs.length,
+        latest: logs.at(-1) && { id: logs.at(-1).id, ok: logs.at(-1).ok, mode: logs.at(-1).mode },
+        sessionCount: DB.sessions.length,
+        sessionRight: DB.sessions[0]?.right,
+        selfGradeDisabled: document.getElementById("selfOk").disabled && document.getElementById("selfNo").disabled,
+        score: S.lastOk,
+      };
+      const pass = actual.logCount === 1
+        && actual.latest?.id === id
+        && actual.latest.ok === true
+        && actual.latest.mode === "exam"
+        && actual.sessionCount === 1
+        && actual.sessionRight === 1
+        && actual.selfGradeDisabled
+        && actual.score === 1;
+      record(output, "exam_subject_review_records_self_grade_once", pass, actual, {
+        logCount: 1, latest: { id, ok: true, mode: "exam" }, sessionCount: 1,
+        sessionRight: 1, selfGradeDisabled: true, score: 1,
+      });
+    });
+
     attempt(results, "local_storage_persists_progress", output => {
       resetQuiz();
       const id = requiredId(roles, "multi");
@@ -245,7 +322,7 @@
       if (!selectedKey) throw new Error(`multi-choice question ${id} has no options`);
       startSession([id], "practice");
       clickOption(selectedKey);
-      const stored = JSON.parse(localStorage.getItem(LS));
+      const stored = JSON.parse(localStorage.getItem(storageKey()));
       const saved = stored.progress?.answers?.[id];
       const actual = {
         mode: stored.progress?.mode,
@@ -283,7 +360,7 @@
     const roles = roleIds(expected);
     attempt(results, "refresh_restores_saved_session", output => {
       const id = requiredId(roles, "multi");
-      const stored = JSON.parse(localStorage.getItem(LS));
+      const stored = JSON.parse(localStorage.getItem(storageKey()));
       const savedSelection = DB.progress?.answers?.[id]?.sel;
       const selectedKey = savedSelection?.[0];
       if (!selectedKey) throw new Error("saved multi-choice selection was not restored");
@@ -349,7 +426,7 @@
       });
     });
 
-    localStorage.removeItem(LS);
+    localStorage.removeItem(storageKey());
   }
 
   globalThis.runQuizSmoke = (phase, expected) => {

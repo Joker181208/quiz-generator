@@ -133,6 +133,19 @@ class BrowserSmokeRunnerTest(unittest.TestCase):
         self.assertEqual(count["expected"]["questions"], 6)
         self.assertTrue(count["ok"], count)
 
+    def test_cloud_preview_uses_cache_for_functional_smoke_without_backend(self):
+        bank = bank_schema.load_bank(BANK_PATH)
+        config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        self.html.write_text(build_quiz.build(bank, config, "cloud"), encoding="utf-8")
+        expected = {"total": 6, "types": DEMO_TYPES, "ids": DEMO_IDS}
+        code, output = self.run_runner(extra_args=("--expect", json.dumps(expected)))
+
+        self.assertEqual(code, 1, output)
+        functional = [item for item in output["assertions"] if item["name"] != "browser_no_errors"]
+        self.assertTrue(functional)
+        self.assertTrue(all(item["ok"] for item in functional), output)
+        self.assertTrue(all("404" in error for error in output["browser_errors"]), output)
+
     def test_relocated_skill_finds_its_bundled_assertions(self):
         installed = self.root / "user-skills/quiz-builder"
         shutil.copytree(

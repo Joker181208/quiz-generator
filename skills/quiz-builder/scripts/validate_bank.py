@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import copy
 import json
 import re
 import sys
@@ -31,19 +30,40 @@ def _read_bank(path: Path) -> Any:
     return bank
 
 
-def _adapt(bank: Any) -> dict:
+def _adapt(bank: Any) -> Any:
     if isinstance(bank, list):
         return adapters.adapt_legacy_array(bank)
-    return adapters.adapt_wrapped_bank(bank)
-
-
-def _canonical_ids(bank: dict) -> dict:
-    """Normalize numeric ids retained from permissive wrapped input."""
-    out = copy.deepcopy(bank)
-    for question in out["questions"]:
-        if type(question.get("id")) is int:
-            question["id"] = str(question["id"])
-    return out
+    if not isinstance(bank, dict):
+        return bank
+    questions = bank.get("questions")
+    # Canonical objects must reach the validator unchanged. Only a wrapped
+    # legacy bank (old ``num`` field, no canonical ``no`` field) is adapted.
+    if (
+        isinstance(questions, list)
+        and questions
+        and all(
+            isinstance(question, dict)
+            and "num" in question
+            and "no" not in question
+            for question in questions
+        )
+    ):
+        adapted = adapters.adapt_wrapped_bank(bank)
+        id_map = {
+            question["id"]: str(question["id"])
+            for question in adapted["questions"]
+            if type(question.get("id")) is int
+        }
+        for question in adapted["questions"]:
+            if type(question.get("id")) is int:
+                question["id"] = str(question["id"])
+        if isinstance(adapted.get("pending_review"), list):
+            adapted["pending_review"] = [
+                id_map.get(item, item) if isinstance(item, str) or type(item) is int else item
+                for item in adapted["pending_review"]
+            ]
+        return adapted
+    return bank
 
 
 def _format_error(error: str) -> str:
@@ -68,7 +88,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        bank = _canonical_ids(_adapt(_read_bank(args.bank)))
+        bank = _adapt(_read_bank(args.bank))
     except ValueError as exc:
         for line in str(exc).splitlines():
             print(_format_error(line))

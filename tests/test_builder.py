@@ -464,6 +464,9 @@ assert.equal(Object.stage,undefined);
 
     def test_cloud_merge_preserves_reserved_id_entries_without_inherited_values(self):
         bank, cfg = load_fixtures()
+        reserved = ["constructor", "__proto__", "toString", "hasOwnProperty"]
+        for index, question_id in zip((0, 1, 2, 5), reserved):
+            bank["questions"][index]["id"] = question_id
         html = build_quiz.build(bank, cfg, "cloud")
         self.run_template(
             html,
@@ -505,6 +508,221 @@ assert.equal(isCorrect(q,{sel:["AB","C"]}),false);
 assert.equal(isCorrect(q,{sel:["A"]}),false);
 assert.equal(isCorrect(q,{sel:[]}),false);
 """,
+        )
+
+    def test_exam_subject_stays_silent_until_one_idempotent_submit(self):
+        bank, cfg = load_fixtures()
+        subject = next(question for question in bank["questions"] if question["type"] == "subject")
+        html = build_quiz.build(bank, cfg)
+        self.run_template(
+            html,
+            """
+const id=SUBJECT_ID, q=byId[id];
+startSession([id],"exam");
+getAns(id).text="我的答案";
+saveProgress();
+assert.equal(DB.log.length,0);
+assert.equal(DB.sessions.length,0);
+assert.ok(!$("main").innerHTML.includes("对照参考答案"));
+assert.ok(!$("main").innerHTML.includes(q.answerText));
+assert.ok(!$("main").innerHTML.includes("我写对了"));
+assert.ok(!$("main").innerHTML.includes("我写漏/写错了"));
+submitExam();
+submitExam();
+assert.equal(DB.log.length,1);
+assert.equal(DB.log[0].id,id);
+assert.equal(DB.log[0].mode,"exam");
+assert.equal(DB.sessions.length,1);
+assert.equal(DB.sessions[0].total,1);
+assert.equal(DB.sessions[0].right,0);
+assert.equal(DB.progress,null);
+assert.ok($("main").innerHTML.includes(q.answerText));
+""".replace("SUBJECT_ID", json.dumps(subject["id"])),
+        )
+
+    def test_resumed_exam_hides_previously_revealed_answers_until_submit(self):
+        bank, cfg = load_fixtures()
+        subject = next(question for question in bank["questions"] if question["type"] == "subject")
+        html = build_quiz.build(bank, cfg)
+        self.run_template(
+            html,
+            """
+const id=SUBJECT_ID, q=byId[id];
+localStorage.setItem(LS,JSON.stringify({progress:{order:[id],cur:0,mode:"exam",answers:{[id]:{text:"旧答案",revealed:true,ok:true}},startedAt:1}}));
+DB=load(); resume();
+assert.equal(S.submitted,false);
+assert.equal(getAns(id).revealed,false);
+assert.equal(getAns(id).ok,null);
+assert.equal(DB.log.length,0);
+assert.ok(!$("main").innerHTML.includes(q.answerText));
+assert.ok(!$("main").innerHTML.includes("我写对了"));
+""".replace("SUBJECT_ID", json.dumps(subject["id"])),
+        )
+
+    def test_exam_subject_review_self_grades_without_duplicate_logs_or_sessions(self):
+        bank, cfg = load_fixtures()
+        subject = next(question for question in bank["questions"] if question["type"] == "subject")
+        html = build_quiz.build(bank, cfg)
+        self.run_template(
+            html,
+            """
+const id=SUBJECT_ID, q=byId[id];
+startSession([id],"exam");
+getAns(id).text="我的答案";
+submitExam();
+assert.equal(S.submitted,true);
+S.cur=0; UI.screen="quiz"; renderQuiz();
+assert.equal(S.mode,"exam");
+assert.ok($("main").innerHTML.includes("参考答案"));
+assert.ok($("main").innerHTML.includes("我写对了"));
+$("selfOk").onclick();
+$("selfOk").onclick();
+assert.equal(DB.log.length,1);
+assert.equal(DB.log[0].ok,true);
+assert.equal(DB.sessions.length,1);
+assert.equal(DB.sessions[0].right,1);
+assert.equal(DB.sched[id].seen,1);
+renderResult(S.lastOk);
+assert.equal(S.lastOk,1);
+""".replace("SUBJECT_ID", json.dumps(subject["id"])),
+        )
+
+    def test_bank_evolution_filters_unknown_ids_and_clears_empty_progress(self):
+        bank, cfg = load_fixtures()
+        bank["questions"] = bank["questions"][:1]
+        bank["counts"].update(total=1, single=1, multi=0, judge=0, subject=0)
+        html = build_quiz.build(bank, cfg)
+        self.run_template(
+            html,
+            """
+const known=QUESTIONS[0].id;
+const stale={
+  log:[{t:1,id:known,ok:true},{t:2,id:"removed",ok:false}],
+  sessions:[{t:3,mode:"practice",total:2,right:1}],
+  marks:[known,"removed",known],
+  sched:{[known]:{seen:1},removed:{seen:2}},
+  memo:{removed:{stage:3}}, notes:{removed:{text:"旧题"}},
+  progress:{order:["removed"],cur:0,answers:{removed:{sel:["A"]}},mode:"practice"}
+};
+const cleaned=normalizeState(stale);
+assert.deepEqual(cleaned.log.map(e=>e.id),[known]);
+assert.deepEqual(cleaned.marks,[known]);
+assert.deepEqual(Object.keys(cleaned.sched),[known]);
+assert.deepEqual(Object.keys(cleaned.memo),[]);
+assert.deepEqual(Object.keys(cleaned.notes),[]);
+assert.equal(cleaned.progress,null);
+localStorage.setItem(LS,JSON.stringify(stale));
+DB=load();
+assert.equal(DB.progress,null);
+assert.ok(!Object.hasOwn(DB.sched,"removed"));
+S=DB.progress; UI.screen="quiz"; resume();
+assert.equal(S,null);
+""",
+        )
+
+    def test_cloud_merge_filters_unknown_ids_and_sanitizes_both_progress_records(self):
+        bank, cfg = load_fixtures()
+        bank["questions"] = bank["questions"][:1]
+        bank["counts"].update(total=1, single=1, multi=0, judge=0, subject=0)
+        html = build_quiz.build(bank, cfg, "cloud")
+        self.run_template(
+            html,
+            """
+const known=QUESTIONS[0].id;
+const makeState=startedAt=>({
+  log:[{t:startedAt,id:"removed",ok:false},{t:startedAt+1,id:known,ok:true}],
+  sessions:[], marks:["removed",known], sched:{removed:{seen:1}}, memo:{}, notes:{removed:{text:"旧"}},
+  progress:{order:["removed",known],cur:9,startedAt,answers:{removed:{sel:["A"]},[known]:{sel:["A"],revealed:false}},mode:"practice"}
+});
+const merged=mergeState(makeState(10),makeState(20));
+assert.deepEqual(merged.log.map(e=>e.id),[known,known]);
+assert.deepEqual(merged.marks,[known]);
+assert.deepEqual(Object.keys(merged.sched),[]);
+assert.deepEqual(Object.keys(merged.notes),[]);
+assert.deepEqual(merged.progress.order,[known]);
+assert.equal(merged.progress.cur,0);
+assert.deepEqual(Object.keys(merged.progress.answers),[known]);
+const empty=mergeState(null,{log:[],sessions:[],marks:[],sched:{},progress:{order:["removed"],answers:{removed:{}}}});
+assert.equal(empty.progress,null);
+""",
+        )
+
+    def test_coach_non_final_wrong_answer_moves_id_and_discards_old_answer(self):
+        bank, cfg = load_fixtures()
+        first = next(question for question in bank["questions"] if question["type"] == "single")
+        second = next(question for question in bank["questions"] if question["id"] != first["id"])
+        html = build_quiz.build(bank, cfg)
+        self.run_template(
+            html,
+            """
+DB.coach.auto=false; DB.coach.requeue=2;
+const first=FIRST_ID, second=SECOND_ID;
+startSession([first,second],"practice");
+const original=S;
+const wrong=byId[first].options.find(o=>!byId[first].answer.includes(o.key)).key;
+getAns(first).sel=[wrong];
+reveal(byId[first]); renderQuiz();
+assert.equal(S,original);
+assert.deepEqual(S.order,[first,second,first]);
+assert.equal(S.cur,1);
+assert.deepEqual(getAns(first).sel,[]);
+assert.equal(getAns(first).revealed,false);
+assert.equal(DB.log.length,1);
+assert.equal(DB.sessions.length,0);
+S.cur=2;
+assert.deepEqual(getAns(first).sel,[]);
+assert.equal(getAns(first).revealed,false);
+""".replace("FIRST_ID", json.dumps(first["id"])).replace("SECOND_ID", json.dumps(second["id"])),
+        )
+
+    def test_coach_wrong_answer_skips_existing_later_retry_without_duplicate_id(self):
+        bank, cfg = load_fixtures()
+        first = next(question for question in bank["questions"] if question["type"] == "single")
+        second = next(question for question in bank["questions"] if question["id"] != first["id"])
+        html = build_quiz.build(bank, cfg)
+        self.run_template(
+            html,
+            """
+DB.coach.auto=false;
+const first=FIRST_ID, second=SECOND_ID, q=byId[first];
+startSession([first,second,first],"practice");
+const wrong=q.options.find(o=>!q.answer.includes(o.key)).key;
+getAns(first).sel=[wrong]; reveal(q); renderQuiz();
+assert.deepEqual(S.order,[first,second,first]);
+assert.equal(S.cur,1);
+assert.deepEqual(getAns(first).sel,[]);
+assert.equal(getAns(first).revealed,false);
+""".replace("FIRST_ID", json.dumps(first["id"])).replace("SECOND_ID", json.dumps(second["id"])),
+        )
+
+    def test_coach_last_wrong_answer_immediately_starts_fresh_retry_session(self):
+        bank, cfg = load_fixtures()
+        question = next(question for question in bank["questions"] if question["type"] == "single")
+        html = build_quiz.build(bank, cfg)
+        self.run_template(
+            html,
+            """
+DB.coach.auto=false;
+const id=QUESTION_ID, q=byId[id];
+startSession([id],"practice");
+const original=S;
+const wrong=q.options.find(o=>!q.answer.includes(o.key)).key;
+getAns(id).sel=[wrong];
+reveal(q); renderQuiz();
+assert.notEqual(S,original);
+assert.deepEqual(S.order,[id]);
+assert.equal(new Set(S.order).size,S.order.length);
+assert.equal(S.cur,0);
+assert.deepEqual(getAns(id).sel,[]);
+assert.equal(getAns(id).revealed,false);
+assert.equal(DB.log.length,1);
+assert.equal(DB.sessions.length,0);
+assert.ok(!$("main").innerHTML.includes("回答错误"));
+getAns(id).sel=[q.answer[0]];
+reveal(q); renderQuiz();
+assert.equal(DB.log.length,2);
+assert.equal(DB.sessions.length,0);
+""".replace("QUESTION_ID", json.dumps(question["id"])),
         )
 
     def test_disabled_memo_hides_entry_plan_stats_and_runtime_branches(self):

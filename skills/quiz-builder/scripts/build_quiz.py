@@ -74,7 +74,8 @@ function defaultState(){ return normalizeState({log:JSON.parse(JSON.stringify(SE
 function readCache(){ try{ const r=localStorage.getItem(CACHE_KEY); return r? normalizeState(JSON.parse(r)): null; }catch(e){ return null; } }
 function writeCache(){ try{ localStorage.setItem(CACHE_KEY, JSON.stringify(DB)); }catch(e){} }
 function mergeState(server, local){
-  if(!server) return normalizeState(local || defaultState());
+  local=normalizeState(local||{});
+  if(!server) return normalizeState(local);
   const base = normalizeState(JSON.parse(JSON.stringify(server)));
   const have = new Set((base.log||[]).map(e=>e.t+'|'+e.id));
   for(const e of (local?.log||[])){ const k=e.t+'|'+e.id; if(!have.has(k)){ base.log.push(e); have.add(k); } }

@@ -73,6 +73,8 @@ class BankSchemaTest(unittest.TestCase):
     def test_bank_level_validation_matrix(self):
         cases = (
             ("invalid pending review", lambda b: b.update(pending_review=[1]), "pending_review", "字符串数组"),
+            ("unknown pending review id", lambda b: b.update(pending_review=["deleted-question"]), "pending_review", "不存在"),
+            ("duplicate pending review id", lambda b: b.update(pending_review=[b["questions"][0]["id"], b["questions"][0]["id"]]), "pending_review", "重复"),
             ("wrong total", lambda b: b["counts"].update(total=99), "counts.total", "实题不一致"),
             ("boolean count", lambda b: b["counts"].update(single=True), "counts.single", "非负整数"),
             ("unknown count", lambda b: b["counts"].update(extra=1), "counts.extra", "已知统计字段"),
@@ -173,6 +175,38 @@ class ValidatorCliTest(unittest.TestCase):
             result = self.run_cli(path, "--strict")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "OK: 1 questions")
+
+    def test_explicit_wrapped_legacy_numeric_id_is_adapted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "wrapped-legacy.json"
+            question = legacy_question()
+            question["id"] = 101
+            path.write_text(json.dumps({"title": "旧题", "questions": [question]}), encoding="utf-8")
+            result = self.run_cli(path, "--strict")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.stdout.strip(), "OK: 1 questions")
+
+    def test_canonical_missing_metadata_is_not_silently_adapted(self):
+        cases = (
+            ("answerText", lambda q: q.pop("answerText")),
+            ("source_page", lambda q: q.pop("source_page")),
+            ("review_flags", lambda q: q.pop("review_flags")),
+            ("numeric id", lambda q: q.update(id=1)),
+        )
+        for name, mutate in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "canonical.json"
+                bank = load_bank(ROOT / "examples/demo-bank.json")
+                mutate(bank["questions"][0])
+                path.write_text(json.dumps(bank, ensure_ascii=False), encoding="utf-8")
+                result = self.run_cli(path, "--strict")
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertIn("ERROR q1", result.stdout)
+            if name == "numeric id":
+                self.assertIn("id: 必须为非空字符串", result.stdout)
+            else:
+                self.assertIn(f"{name}: 缺失", result.stdout)
+            self.assertEqual(result.stderr, "")
 
     def test_duplicate_option_keys_are_reported_across_bank_formats(self):
         canonical = load_bank(ROOT / "examples/demo-bank.json")

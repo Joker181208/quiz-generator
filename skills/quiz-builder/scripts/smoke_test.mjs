@@ -18,6 +18,8 @@ const EXPECTED_SMOKE_ASSERTIONS = [
   "practice_wrong_answer_grades_and_logs",
   "exam_does_not_log_before_submit",
   "exam_submit_logs_all_once",
+  "exam_subject_is_silent_before_submit",
+  "exam_subject_review_records_self_grade_once",
   "local_storage_persists_progress",
   "refresh_restores_saved_session",
   "mobile_390_home_no_horizontal_overflow",

@@ -333,23 +333,47 @@ function mergeIdMap(current,incoming){
   return merged;
 }
 function normalizeProgress(progress){
-  if(!progress || typeof progress!=="object") return null;
-  progress.answers=idMap(ownValue(progress,"answers"));
+  if(!progress || typeof progress!=="object" || progress.submitted) return null;
+  const order=[];
+  for(const id of Array.isArray(progress.order)?progress.order:[]){
+    if(typeof id==="string" && byId[id] && !order.includes(id)) order.push(id);
+  }
+  if(!order.length) return null;
+  const allowed=new Set(order), answers=Object.create(null);
+  for(const [id,value] of Object.entries(idMap(ownValue(progress,"answers")))){
+    if(!allowed.has(id) || !value || typeof value!=="object") continue;
+    answers[id]={
+      sel:Array.isArray(value.sel)?value.sel.filter(key=>typeof key==="string"):[],
+      text:typeof value.text==="string"?value.text:"",
+      revealed:progress.mode==="exam"?false:value.revealed===true,
+      ok:progress.mode==="exam"?null:(typeof value.ok==="boolean"?value.ok:null),
+      selfGraded:progress.mode==="exam"?false:value.selfGraded===true
+    };
+  }
+  progress.order=order; progress.answers=answers; progress.submitted=false;
+  progress.cur=Number.isInteger(progress.cur)?Math.max(0,Math.min(progress.cur,order.length-1)):0;
+  progress.mode=progress.mode==="exam"?"exam":"practice";
+  progress.startedAt=Number.isFinite(progress.startedAt)?progress.startedAt:0;
   return progress;
 }
 function normalizeState(state){
   const s=state && typeof state==="object" ? state : {};
   const coach=ownValue(s,"coach");
-  s.log=Array.isArray(ownValue(s,"log"))?s.log:[];
+  s.log=Array.isArray(ownValue(s,"log"))?s.log.filter(e=>e && typeof e==="object" && typeof e.id==="string" && byId[e.id]):[];
   s.sessions=Array.isArray(ownValue(s,"sessions"))?s.sessions:[];
-  s.marks=Array.isArray(ownValue(s,"marks"))?s.marks:[];
+  s.marks=[...new Set((Array.isArray(ownValue(s,"marks"))?s.marks:[]).filter(id=>typeof id==="string" && byId[id]))];
   s.progress=normalizeProgress(ownValue(s,"progress"));
   s.coach=Object.create(null);
   for(const key of Object.keys(COACH_DEFAULT)) s.coach[key]=ownValue(coach,key) ?? COACH_DEFAULT[key];
-  s.sched=idMap(ownValue(s,"sched")); s.memo=idMap(ownValue(s,"memo")); s.notes=idMap(ownValue(s,"notes"));
+  s.sched=filterIdMap(ownValue(s,"sched")); s.memo=filterIdMap(ownValue(s,"memo")); s.notes=filterIdMap(ownValue(s,"notes"));
   s.feed=Array.isArray(ownValue(s,"feed"))?s.feed:[];
   s.lastCoachMsg=ownValue(s,"lastCoachMsg")||null;
   return s;
+}
+function filterIdMap(source){
+  const map=idMap(source);
+  for(const id of Object.keys(map)) if(!byId[id]) delete map[id];
+  return map;
 }
 
 const COACH_DEFAULT = { budget:120, weight:60, batch:20, interval:"1-3-7", mastery:2, requeue:3, auto:true, shuffle:false, sound:false };
@@ -398,8 +422,18 @@ function coachOnAnswer(q, ok){
     else { s.due=now+(s.streak>=2?I[1]:I[0])*DAY; kind="ok"; msg=`#${q.num} 对，连对 ${s.streak} 次，${s.streak>=2?I[1]:I[0]} 天后再碰。`; }
   } else { s.streak=0; s.due=now+I[0]*DAY; kind="no";
     msg=`#${q.num} 错（正确 ${q.answerText}）。${DB.coach.requeue} 题后重现＋明日错题队列。`;
-    if(S&&!S.submitted&&S.mode==="practice"&&!S.order.slice(S.cur+1).includes(q.id)){
-      S.order.splice(Math.min(S.cur+1+DB.coach.requeue,S.order.length),0,q.id);
+    if(S&&!S.submitted&&S.mode==="practice"){
+      const hasLater=S.order.slice(S.cur+1).includes(q.id);
+      if(!hasLater){
+        if(S.cur<S.order.length-1){
+          delete S.answers[q.id];
+          S.order.splice(Math.min(S.cur+1+DB.coach.requeue,S.order.length),0,q.id);
+          S.cur++;
+        }else{
+          startSession([q.id],"practice");
+          msg=`#${q.num} 错，已清空旧答案并立即开启独立重练。`;
+        }
+      }else{ delete S.answers[q.id]; S.cur++; }
     }
   }
   pushFeed(kind,msg); DB.lastCoachMsg={kind,msg};
@@ -474,6 +508,21 @@ function logAnswer(q, ok, sel, text){
   if(DB.log.length>20000) DB.log.splice(0, DB.log.length-20000);
   coachOnAnswer(q, ok);
   persist(); refreshSide();
+}
+function gradeExamSubject(q, ok){
+  const a=getAns(q.id);
+  if(!S || !S.submitted || S.mode!=="exam" || q.type!=="subject" || a.selfGraded) return;
+  a.text=$("subjTa") ? $("subjTa").value : a.text;
+  const previous=a.ok===true;
+  a.ok=!!ok; a.selfGraded=true;
+  const entry=[...DB.log].reverse().find(e=>e.id===q.id && e.mode==="exam" && e.t>=S.startedAt);
+  if(entry) entry.ok=!!ok;
+  const s=schedFor(q.id), I=iv();
+  s.streak=ok?1:0; s.due=Date.now()+I[0]*DAY;
+  if(S.examSummary) S.examSummary.right+=Number(ok)-Number(previous);
+  S.lastOk=S.examSummary?S.examSummary.right:S.lastOk;
+  pushFeed(ok?"ok":"no",`#${q.num} 简答自评：${ok?"写对":"写漏/写错"}。`);
+  persist(); refreshSide(); renderQuiz();
 }
 
 /* ---------- 侧栏 ---------- */
@@ -554,21 +603,30 @@ function maybeAutoAdvance(){
   setTimeout(()=>{ const ids=coachRecommend().ids; if(ids.length) startSession(ids,UI.mode); else {S=null;renderHome();toast("全部任务完成 🎉");} },700);
 }
 function submitExam(){
+  if(!S || S.submitted) return;
   S.submitted=true;
   let ok=0;
   for(const id of S.order){ const q=byId[id], a=getAns(id);
-    const good = q.type==="subject"? (a.ok===true) : isCorrect(q,a);
-    a.revealed=true; a.ok=good; if(good)ok++;
+    const good = q.type==="subject"? false : isCorrect(q,a);
+    a.revealed=true; a.ok=good; a.selfGraded=false; if(good)ok++;
     logAnswer(q, good, a.sel, a.text);
   }
-  DB.sessions.unshift({t:Date.now(),mode:"exam",total:S.order.length,right:ok});
+  const summary={t:Date.now(),mode:"exam",total:S.order.length,right:ok};
+  S.examSummary=summary;
+  DB.sessions.unshift(summary);
   DB.sessions=DB.sessions.slice(0,60);
-  pushFeed("tip",`模拟交卷：${S.order.length} 题对 ${ok}（${Math.round(ok/S.order.length*100)}%）。下一步：重刷本次错题。`);
+  S.lastOk=ok;
+  pushFeed("tip",`模拟交卷：${S.order.length} 题对 ${ok}（${Math.round(ok/S.order.length*100)}%）。简答可逐题自评，客观题进入复盘。`);
   DB.progress=null; persist(); refreshSide(); renderResult(ok);
+}
+function reviewExam(id){
+  const index=S.order.indexOf(id);
+  if(index<0) return;
+  S.cur=index; UI.screen="quiz"; renderQuiz();
 }
 
 /* ---------- 渲染 ---------- */
-function render(){ if(!MEMO_ENABLED && UI.mode==="memo"){UI.mode="practice";MS=null;if(UI.screen==="memo")UI.screen="home";} refreshSide(); if(MEMO_ENABLED&&UI.mode==="memo"){ if(UI.screen==="memo"&&MS) renderMemo(); else renderMemoHome(); return; } if(UI.screen==="quiz"&&S&&!S.submitted) renderQuiz(); else if(UI.screen==="result") renderResult(S.lastOk); else renderHome(); }
+function render(){ if(!MEMO_ENABLED && UI.mode==="memo"){UI.mode="practice";MS=null;if(UI.screen==="memo")UI.screen="home";} refreshSide(); if(MEMO_ENABLED&&UI.mode==="memo"){ if(UI.screen==="memo"&&MS) renderMemo(); else renderMemoHome(); return; } if(UI.screen==="quiz"&&S) renderQuiz(); else if(UI.screen==="result") renderResult(S.lastOk); else renderHome(); }
 function renderHome(){
   UI.screen="home";
   const st=stats(); const latest=latestPerId();
@@ -614,8 +672,9 @@ function renderQuiz(){
       if(showFb){ if(q.answer[0]===k)cls+=" right"; else if(a.sel.includes(k))cls+=" wrong"; }
       return `<button class="${cls}" data-j="${k}">${k==="T"?"✓ 正确":"✗ 错误"}</button>`;}).join("")}</div>`;
   } else if(q.type==="subject"){
-    body=`<textarea id="subjTa" placeholder="写下你的答案…（简答 0% 蒙对率，先自己写再对照）">${esc(a.text)}</textarea>
-      ${showFb?`<div class="navrow"><button class="btn ok" id="selfOk">✅ 我写对了</button><button class="btn err" id="selfNo">❌ 我写漏/写错了</button></div>`
+    body=`<textarea id="subjTa" ${S.submitted?"readonly":""} placeholder="写下你的答案…（简答 0% 蒙对率，先自己写再对照）">${esc(a.text)}</textarea>
+      ${showFb?`<div class="navrow"><button class="btn ok" id="selfOk" ${a.selfGraded?"disabled":""}>${a.selfGraded?"✅ 已自评：写对":"✅ 我写对了"}</button><button class="btn err" id="selfNo" ${a.selfGraded?"disabled":""}>${a.selfGraded?"❌ 已自评：写漏/写错":"❌ 我写漏/写错了"}</button></div>`
+              :S.mode==="exam"?`<div class="note">交卷后显示参考答案并自评。</div>`
               :`<div class="navrow"><button class="btn pri" id="subjReveal">对照参考答案</button></div>`}`;
   } else {
     body=`<div class="opts">${q.options.map(o=>{
@@ -658,7 +717,7 @@ function renderQuiz(){
       ${body}${fb}
       <div class="navrow"><button class="btn ghost" id="qPrev" ${S.cur?"":"disabled"}>← 上一题</button>
         <button class="btn ghost" id="qNext" ${S.cur<S.order.length-1?"":"disabled"}>下一题 →</button><span class="sp"></span>
-        ${S.mode==="exam"?`<button class="btn pri" id="qSubmit">交卷（${done}/${S.order.length}）</button>`:`<button class="btn ghost" id="qFinish">结束并保存</button>`}</div>
+        ${S.mode==="exam"&&!S.submitted?`<button class="btn pri" id="qSubmit">交卷（${done}/${S.order.length}）</button>`:S.submitted?`<button class="btn ghost" id="qResult">返回交卷结果</button>`:`<button class="btn ghost" id="qFinish">结束并保存</button>`}</div>
     </div>
     <div class="card" id="sheetCard" style="display:none;margin-top:16px"><b style="font-size:14px">答题卡</b><div class="sheet" id="sheet"></div></div>`;
   $("qHome").onclick=()=>{saveProgress();S=null;renderHome();};
@@ -667,18 +726,20 @@ function renderQuiz(){
   $("qPrev").onclick=()=>{S.cur--;saveProgress();renderQuiz();};
   $("qNext").onclick=()=>{S.cur++;saveProgress();renderQuiz();};
   if($("qSubmit")) $("qSubmit").onclick=()=>{ if(confirm("交卷后统一判分并写入记录，确认？")) submitExam(); };
+  if($("qResult")) $("qResult").onclick=()=>{UI.screen="result";renderResult(S.lastOk);};
   if($("qFinish")) $("qFinish").onclick=()=>{ const right=S.order.filter(id=>S.answers[id]&&S.answers[id].ok).length; DB.sessions.unshift({t:Date.now(),mode:"practice",total:done,right}); DB.sessions=DB.sessions.slice(0,60); pushFeed("tip",`本批结束：${done} 题对 ${right}。下一步见首页教练计划。`); saveProgress(); S=null; renderHome(); toast("进度已保存"); };
   document.querySelectorAll("[data-o]").forEach(el=>el.onclick=()=>{
+    if(S.submitted)return;
     const k=el.dataset.o;
     if(q.type==="multi"){ const i=a.sel.indexOf(k); i>=0?a.sel.splice(i,1):a.sel.push(k); saveProgress(); renderQuiz(); }
     else { a.sel=[k]; if(S.mode==="practice"){reveal(q);renderQuiz();} else {saveProgress(); renderQuiz();} }
   });
-  document.querySelectorAll("[data-j]").forEach(el=>el.onclick=()=>{ a.sel=[el.dataset.j]; if(S.mode==="practice"){reveal(q);renderQuiz();} else {saveProgress();renderQuiz();} });
+  document.querySelectorAll("[data-j]").forEach(el=>el.onclick=()=>{ if(S.submitted)return; a.sel=[el.dataset.j]; if(S.mode==="practice"){reveal(q);renderQuiz();} else {saveProgress();renderQuiz();} });
   if($("multiOk")) $("multiOk").onclick=()=>{ reveal(q); renderQuiz(); };
-  if($("subjTa")) $("subjTa").oninput=e=>{ a.text=e.target.value; saveProgress(); };
+  if($("subjTa")) $("subjTa").oninput=e=>{ if(S.submitted)return; a.text=e.target.value; saveProgress(); };
   if($("subjReveal")) $("subjReveal").onclick=()=>{ a.text=$("subjTa").value; reveal(q); renderQuiz(); };
-  if($("selfOk")) $("selfOk").onclick=()=>{ a.ok=true; logAnswer(q,true,[],a.text); saveProgress(); renderQuiz(); maybeAutoAdvance(); };
-  if($("selfNo")) $("selfNo").onclick=()=>{ a.ok=false; logAnswer(q,false,[],a.text); saveProgress(); renderQuiz(); maybeAutoAdvance(); };
+  if($("selfOk")) $("selfOk").onclick=()=>{ if(S.submitted)gradeExamSubject(q,true); else {a.ok=true; logAnswer(q,true,[],a.text); saveProgress(); renderQuiz(); maybeAutoAdvance();} };
+  if($("selfNo")) $("selfNo").onclick=()=>{ if(S.submitted)gradeExamSubject(q,false); else {a.ok=false; logAnswer(q,false,[],a.text); saveProgress(); renderQuiz(); maybeAutoAdvance();} };
   if($("noteSave")) $("noteSave").onclick=()=>{ DB.notes=idMap(DB.notes); DB.notes[q.id]={text:$("noteTa").value,last:Date.now()}; persist(); toast("修复笔记已保存"); };
   bindStrip();
   renderSheet();
@@ -704,7 +765,7 @@ function renderResult(ok){
   $("rHome").onclick=()=>{S=null;renderHome();};
   $("rAgain").onclick=()=>startSession(poolIds(),UI.mode);
   $("rWrong").onclick=()=>{const ids=S.order.filter(id=>!S.answers[id].ok); if(ids.length)startSession(ids,"practice"); else toast("本次全对 🎉");};
-  document.querySelectorAll(".ritem").forEach(b=>b.onclick=()=>{ const id=b.dataset.id; startSession([id],"practice"); });
+  document.querySelectorAll(".ritem").forEach(b=>b.onclick=()=>reviewExam(b.dataset.id));
 }
 
 /* ---------- 记录抽屉 ---------- */

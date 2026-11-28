@@ -230,4 +230,16 @@ def validate_bank(bank: Any) -> list[str]:
                         f"引用了不存在的选项 key：{answer}",
                     )
 
+    if isinstance(pending_review, list):
+        seen_pending: set[str] = set()
+        for index, question_id in enumerate(pending_review):
+            if not isinstance(question_id, str):
+                continue
+            if question_id in seen_pending:
+                _error(errors, "题库", f"pending_review[{index}]", f"重复：{question_id}")
+            else:
+                seen_pending.add(question_id)
+            if question_id not in seen_ids:
+                _error(errors, "题库", f"pending_review[{index}]", f"题目 id 不存在：{question_id}")
+
     return errors
